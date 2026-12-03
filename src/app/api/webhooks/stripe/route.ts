@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { stripe, parseFailedInvoice } from "@/lib/stripe";
+import Stripe from "stripe";
+import { stripe as defaultStripe, parseFailedInvoice } from "@/lib/stripe";
 import { initiateDunningSequence, triggerCircuitBreaker } from "@/lib/scheduler";
 import { db } from "@/lib/db";
 
@@ -7,13 +8,28 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.text();
     const signature = req.headers.get("stripe-signature");
-    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+
+    // Multi-tenant merchant lookup via ?merchant_id=... (from 60-Second Stripe Setup Wizard)
+    const { searchParams } = new URL(req.url);
+    const merchantIdParam = searchParams.get("merchant_id") || undefined;
+    const merchant = await db.getMerchant(
+      merchantIdParam && merchantIdParam !== "default" ? merchantIdParam : undefined
+    );
+
+    const webhookSecret =
+      merchant?.stripe_webhook_secret || process.env.STRIPE_WEBHOOK_SECRET;
+    const stripeApiKey =
+      merchant?.stripe_restricted_key || process.env.STRIPE_SECRET_KEY;
+    const stripeClient = stripeApiKey
+      ? new Stripe(stripeApiKey, { apiVersion: "2025-02-24.acacia" as any })
+      : defaultStripe;
 
     let event: any;
 
-    if (webhookSecret && signature && stripe) {
+    if (webhookSecret && signature && stripeClient) {
       try {
-        event = stripe.webhooks.constructEvent(body, signature, webhookSecret);
+        event = stripeClient.webhooks.constructEvent(body, signature, webhookSecret);
+        console.log("[Dunnify Webhook] Stripe signature cryptographically verified!");
       } catch (err: any) {
         console.error(`[Dunnify] Webhook signature verification failed: ${err.message}`);
         return NextResponse.json({ error: "Invalid signature" }, { status: 400 });
@@ -22,7 +38,7 @@ export async function POST(req: NextRequest) {
       // In development, testing, or simulation mode, parse the body directly
       try {
         event = JSON.parse(body);
-      } catch (err) {
+      } catch {
         return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
       }
     }
@@ -34,12 +50,31 @@ export async function POST(req: NextRequest) {
         const invoice = event.data?.object || event.invoice || event;
         const payload = parseFailedInvoice(invoice);
 
+        // If Stripe invoice omitted phone number, enrich directly from Stripe Customer API
+        if (!payload.customerPhone && stripeClient && payload.customerId && payload.customerId.startsWith("cus_")) {
+          try {
+            const customer = await stripeClient.customers.retrieve(payload.customerId);
+            if (!("deleted" in customer && customer.deleted)) {
+              if (customer.phone) payload.customerPhone = customer.phone;
+              if ((!payload.customerName || payload.customerName === "Valued Customer") && customer.name) {
+                payload.customerName = customer.name;
+              }
+              if ((!payload.customerEmail || payload.customerEmail === "customer@example.com") && customer.email) {
+                payload.customerEmail = customer.email;
+              }
+            }
+          } catch (custErr: any) {
+            console.warn(`[Dunnify Webhook] Could not enrich customer ${payload.customerId}:`, custErr.message);
+          }
+        }
+
         console.log(
           `[Dunnify Alert] Payment failed for ${payload.customerName} (${payload.customerEmail}): ${payload.amount} ${payload.currency}`
         );
 
         // Schedule Multi-Stage Dunning Sequence (creates & inserts into recovery_events table)
         const sequenceResult = await initiateDunningSequence({
+          merchantId: merchant?.id,
           stripeInvoiceId: payload.invoiceId,
           stripeCustomerId: payload.customerId,
           customerName: payload.customerName,

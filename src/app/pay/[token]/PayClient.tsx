@@ -47,8 +47,20 @@ export default function PayClient({ token }: PayClientProps) {
     loadInvoice();
   }, [token]);
 
+  const isLiveStripeInvoice = Boolean(
+    eventData?.hosted_invoice_url &&
+      /^https:\/\/invoice\.stripe\.com\//.test(eventData.hosted_invoice_url)
+  );
+
   const handle1ClickPay = async () => {
     setProcessing(true);
+
+    // Real Stripe Hosted Invoice -> redirect directly to Stripe Checkout for live payment capture
+    if (isLiveStripeInvoice && eventData?.hosted_invoice_url) {
+      window.location.href = eventData.hosted_invoice_url;
+      return;
+    }
+
     try {
       const res = await fetch(`/api/pay/${token}`, {
         method: "POST",
