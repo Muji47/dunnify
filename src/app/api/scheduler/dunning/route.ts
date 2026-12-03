@@ -92,7 +92,8 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      const actionUrl = `https://dunnify.com/pay/${event.pay_token}`;
+      const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app").replace(/\/$/, "");
+      const actionUrl = `${appUrl}/pay/${event.pay_token}`;
       const dispatchResult = await sendWhatsAppDunningMessage({
         recipientPhone: event.customer_phone || "+1 (555) 019-2834",
         customerName: event.customer_name,
@@ -102,6 +103,7 @@ export async function POST(req: NextRequest) {
         actionUrl,
         stage,
         invoiceId: event.stripe_invoice_id,
+        merchantId: event.merchant_id,
       });
 
       const messageStatus = dispatchResult.success ? "delivered" : "failed";

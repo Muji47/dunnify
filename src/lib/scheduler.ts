@@ -55,7 +55,8 @@ export async function initiateDunningSequence(
 
   const merchant = await db.getMerchant(params.merchantId);
   const payToken = `tok_${Math.random().toString(36).substring(2, 10)}_${Date.now().toString(36)}`;
-  const actionUrl = `https://dunnify.com/pay/${payToken}`;
+  const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app").replace(/\/$/, "");
+  const actionUrl = `${appUrl}/pay/${payToken}`;
 
   const isOptedOut = params.customerPhone ? await db.isCustomerOptedOut(params.customerPhone) : false;
   const hasPhone = Boolean(params.customerPhone && params.customerPhone.trim().length > 5 && !isOptedOut);
@@ -144,6 +145,7 @@ export async function initiateDunningSequence(
       actionUrl,
       stage: 1,
       invoiceId: params.stripeInvoiceId,
+      merchantId: merchant.id,
     });
 
     stage1Status = stage1DispatchResult.success ? "delivered" : "failed" as any;
@@ -321,6 +323,7 @@ export async function processDueScheduledMessages(): Promise<{
         actionUrl: msg.action_url,
         stage: msg.stage,
         invoiceId: event.stripe_invoice_id,
+        merchantId: event.merchant_id,
       });
 
       const sentStatus = dispatchResult.success ? "delivered" : "failed";

@@ -154,16 +154,19 @@ export async function POST(req: NextRequest) {
             );
 
             if (matchedEvent) {
+              const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app").replace(/\/$/, "");
+              const payLink = `${appUrl}/pay/${matchedEvent.pay_token}`;
               await sendWhatsAppDunningMessage({
                 recipientPhone: senderPhone,
                 customerName: matchedEvent.customer_name,
                 amount: matchedEvent.amount,
                 currency: matchedEvent.currency,
                 planName: matchedEvent.plan_name,
-                actionUrl: `https://dunnify.com/pay/${matchedEvent.pay_token}`,
+                actionUrl: payLink,
                 stage: matchedEvent.current_stage,
                 invoiceId: matchedEvent.stripe_invoice_id,
-                customBody: `Hi ${matchedEvent.customer_name}, we received your message. You can review your subscription invoice and securely settle in 10 seconds via Apple Pay or Card here:\nhttps://dunnify.com/pay/${matchedEvent.pay_token}\n\nReply STOP to unsubscribe.`,
+                merchantId: matchedEvent.merchant_id,
+                customBody: `Hi ${matchedEvent.customer_name}, we received your message. You can review your subscription invoice and securely settle in 10 seconds via Apple Pay or Card here:\n${payLink}\n\nReply STOP to unsubscribe.`,
               });
             }
           }

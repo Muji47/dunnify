@@ -1,4 +1,4 @@
-import { DunningStage } from "./db";
+import { DunningStage, db } from "./db";
 
 export interface SendWhatsAppOptions {
   recipientPhone: string;
@@ -10,6 +10,9 @@ export interface SendWhatsAppOptions {
   stage: DunningStage;
   invoiceId: string;
   customBody?: string;
+  merchantId?: string;
+  metaToken?: string;
+  metaPhoneNumberId?: string;
 }
 
 export interface WhatsAppMessageResult {
@@ -97,8 +100,25 @@ export function getDunningMessageCopy(
 export async function sendWhatsAppDunningMessage(
   options: SendWhatsAppOptions
 ): Promise<WhatsAppMessageResult> {
-  const token = process.env.META_WHATSAPP_TOKEN;
-  const phoneNumberId = process.env.META_PHONE_NUMBER_ID;
+  // Resolve credentials: explicit option -> merchant DB settings -> environment variables
+  let token = options.metaToken;
+  let phoneNumberId = options.metaPhoneNumberId;
+
+  if (!token || !phoneNumberId) {
+    try {
+      const merchant = await db.getMerchant(options.merchantId);
+      token = token || merchant?.meta_whatsapp_token;
+      phoneNumberId = phoneNumberId || merchant?.meta_whatsapp_phone_number_id;
+    } catch {
+      // ignore DB lookup error, fall back to env vars
+    }
+  }
+
+  token = token || process.env.META_WHATSAPP_TOKEN;
+  phoneNumberId =
+    phoneNumberId ||
+    process.env.META_PHONE_NUMBER_ID ||
+    process.env.META_WHATSAPP_PHONE_NUMBER_ID;
 
   const targetPhone = options.recipientPhone || "+1 (555) 019-2834";
   const formattedAmount = new Intl.NumberFormat("en-US", {
@@ -122,89 +142,71 @@ export async function sendWhatsAppDunningMessage(
     try {
       // Clean phone number to digits only (E.164 without '+')
       const cleanPhone = targetPhone.replace(/[^0-9]/g, "");
+      const graphEndpoint = `https://graph.facebook.com/v22.0/${phoneNumberId}/messages`;
 
-      const templatePayload = {
-        messaging_product: "whatsapp",
-        recipient_type: "individual",
-        to: cleanPhone,
-        type: "template",
-        template: {
-          name: "dunnify_payment_failed_alert",
-          language: { code: "en_US" },
-          components: [
-            {
-              type: "header",
-              parameters: [
-                {
-                  type: "text",
-                  text: options.stage === 3 ? "Action Required: Final Notice" : "Payment Update Needed",
-                },
-              ],
-            },
-            {
-              type: "body",
-              parameters: [
+      // If customBody is explicitly provided (e.g. STOP ack / reply), send direct text first
+      if (!options.customBody) {
+        const templateName =
+          options.stage === 1
+            ? "dunnify_payment_failed_alert_v1"
+            : options.stage === 2
+            ? "dunnify_payment_reminder_v1"
+            : "dunnify_final_notice_v1";
+
+        const payPathSuffix = options.actionUrl.replace(/^https?:\/\/[^\/]+\/pay\//, "");
+
+        const bodyParameters =
+          options.stage === 1
+            ? [
                 { type: "text", text: options.customerName },
                 { type: "text", text: formattedAmount },
                 { type: "text", text: planName },
-              ],
-            },
-            {
-              type: "button",
-              sub_type: "url",
-              index: "0",
-              parameters: [
-                {
-                  type: "text",
-                  text: options.actionUrl.replace(/^https?:\/\/[^\/]+\//, ""),
-                },
-              ],
-            },
-          ],
-        },
-      };
+              ]
+            : [
+                { type: "text", text: options.customerName },
+                { type: "text", text: planName },
+              ];
 
-      const response = await fetch(
-        `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
-        {
+        const components: any[] = [
+          {
+            type: "body",
+            parameters: bodyParameters,
+          },
+          {
+            type: "button",
+            sub_type: "url",
+            index: "0",
+            parameters: [{ type: "text", text: payPathSuffix }],
+          },
+        ];
+
+        const templatePayload = {
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to: cleanPhone,
+          type: "template",
+          template: {
+            name: templateName,
+            language: { code: "en_US" },
+            components,
+          },
+        };
+
+        const response = await fetch(graphEndpoint, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${token}`,
             "Content-Type": "application/json",
           },
           body: JSON.stringify(templatePayload),
-        }
-      );
+        });
 
-      const data = await response.json();
-      if (!response.ok) {
-        // Fallback: If custom template is still in review with Meta, attempt direct text message
-        const textPayload = {
-          messaging_product: "whatsapp",
-          recipient_type: "individual",
-          to: cleanPhone,
-          type: "text",
-          text: { body: messageBody },
-        };
-
-        const textResponse = await fetch(
-          `https://graph.facebook.com/v19.0/${phoneNumberId}/messages`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(textPayload),
-          }
-        );
-
-        const textData = await textResponse.json();
-        if (textResponse.ok) {
-          console.log(`[Meta Cloud API] Message delivered via direct text fallback (template in review).`);
+        const data = await response.json();
+        if (response.ok) {
+          console.log(`[Meta Cloud API] Template ${templateName} delivered to ${cleanPhone}`);
           return {
             success: true,
-            messageId: textData.messages?.[0]?.id,
+            messageId: data.messages?.[0]?.id,
             mode: "production",
             recipient: targetPhone,
             body: messageBody,
@@ -213,9 +215,38 @@ export async function sendWhatsAppDunningMessage(
           };
         }
 
+        console.warn(
+          `[Meta Cloud API] Template ${templateName} unavailable (${data.error?.message}). Falling back to direct text.`
+        );
+      }
+
+      // Direct text message (works within 24h customer-service window or for replies)
+      const textPayload = {
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to: cleanPhone,
+        type: "text",
+        text: {
+          preview_url: true,
+          body: messageBody,
+        },
+      };
+
+      const textResponse = await fetch(graphEndpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(textPayload),
+      });
+
+      const textData = await textResponse.json();
+      if (textResponse.ok) {
+        console.log(`[Meta Cloud API] Direct WhatsApp message delivered to ${cleanPhone}.`);
         return {
-          success: false,
-          error: data.error?.message || textData.error?.message || "WhatsApp API error",
+          success: true,
+          messageId: textData.messages?.[0]?.id,
           mode: "production",
           recipient: targetPhone,
           body: messageBody,
@@ -225,8 +256,8 @@ export async function sendWhatsAppDunningMessage(
       }
 
       return {
-        success: true,
-        messageId: data.messages?.[0]?.id,
+        success: false,
+        error: textData.error?.message || "WhatsApp API error",
         mode: "production",
         recipient: targetPhone,
         body: messageBody,
