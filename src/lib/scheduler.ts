@@ -7,6 +7,7 @@ import {
 import { sendEmergencyDunningEmail } from "./email";
 import { scheduleDunningMessageWithQStash } from "./qstash";
 import { notifySlackPaymentFailed, notifySlackPaymentRecovered } from "./slack";
+import { evaluateMerchantBilling } from "./polar";
 
 export interface ScheduleSequenceParams {
   merchantId?: string;
@@ -80,6 +81,25 @@ export async function initiateDunningSequence(
     current_stage: 1,
     plan_name: params.planName || "Monthly Subscription",
   });
+
+  // Billing Gate: Pause automated outbound WhatsApp/Email dispatches if merchant trial/plan expired
+  const billingState = evaluateMerchantBilling(merchant);
+  if (!billingState.canRunAutomation) {
+    console.warn(
+      `[Dunnify Billing Gate] Merchant ${merchant.email} subscription is ${billingState.status}. Event recorded, outbound automation paused until plan upgrade.`
+    );
+    return {
+      recoveryEvent,
+      stage1Dispatched: false,
+      channelUsed: hasPhone ? "whatsapp" : "email",
+      dispatchResult: {
+        paused: true,
+        reason: "subscription_inactive",
+        subscriptionStatus: billingState.status,
+      },
+      stagesScheduled: 0,
+    };
+  }
 
   // Edge Case 1: Missing Customer Phone Number or Opted-out -> Fallback to emergency email dunning
   if (!hasPhone) {

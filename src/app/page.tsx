@@ -628,7 +628,7 @@ export default function Home() {
                 </ul>
               </div>
               <Link
-                href="/dashboard"
+                href="/signup?plan=starter"
                 className="mt-8 w-full py-3 rounded-xl font-bold text-sm bg-white/10 hover:bg-white/15 text-white transition text-center"
               >
                 Get Started
@@ -664,7 +664,7 @@ export default function Home() {
                 </ul>
               </div>
               <Link
-                href="/dashboard"
+                href="/signup?plan=growth"
                 className="mt-8 w-full py-3 rounded-xl font-bold text-sm bg-emerald-500 hover:bg-emerald-400 text-black transition shadow-lg shadow-emerald-500/25 text-center"
               >
                 Start 14-Day Free Trial
@@ -697,10 +697,10 @@ export default function Home() {
                 </ul>
               </div>
               <Link
-                href="/dashboard"
+                href="/signup?plan=scale"
                 className="mt-8 w-full py-3 rounded-xl font-bold text-sm bg-white/10 hover:bg-white/15 text-white transition text-center"
               >
-                Contact Sales
+                Start Scale Plan
               </Link>
             </div>
           </div>

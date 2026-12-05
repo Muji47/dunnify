@@ -7,6 +7,8 @@ export type MessageChannel = "whatsapp" | "email" | "sms";
 export type MessageStatus = "scheduled" | "sent" | "delivered" | "read" | "failed" | "cancelled";
 export type DunningStage = 1 | 2 | 3;
 
+export type SubscriptionStatus = "trialing" | "active" | "past_due" | "canceled" | "expired";
+
 export interface Merchant {
   id: string;
   name: string;
@@ -19,6 +21,12 @@ export interface Merchant {
   meta_whatsapp_token?: string;
   slack_webhook_url?: string;
   plan_tier: "starter" | "growth" | "scale";
+  subscription_status?: SubscriptionStatus;
+  trial_ends_at?: string;
+  polar_customer_id?: string;
+  polar_subscription_id?: string;
+  current_period_end?: string;
+  monthly_recovery_limit?: number;
   quiet_hours_enabled: boolean;
   quiet_hours_start: string;
   quiet_hours_end: string;
@@ -174,12 +182,21 @@ export const db = {
     const id = merchantData.id || (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : defaultMerchant.id);
     const now = new Date().toISOString();
 
+    const tier = merchantData.plan_tier || "growth";
+    const defaultLimit = tier === "starter" ? 10000 : tier === "scale" ? -1 : 50000;
+    const trialEnds =
+      merchantData.trial_ends_at ||
+      new Date(Date.now() + 14 * 24 * 3600 * 1000).toISOString();
+
     const newMerchant: Merchant = {
       id,
       name: merchantData.name,
       email: merchantData.email.toLowerCase(),
       company_name: merchantData.company_name || `${merchantData.name}'s Company`,
-      plan_tier: merchantData.plan_tier || "growth",
+      plan_tier: tier,
+      subscription_status: merchantData.subscription_status || "trialing",
+      trial_ends_at: trialEnds,
+      monthly_recovery_limit: merchantData.monthly_recovery_limit ?? defaultLimit,
       quiet_hours_enabled: merchantData.quiet_hours_enabled ?? true,
       quiet_hours_start: merchantData.quiet_hours_start || "22:00",
       quiet_hours_end: merchantData.quiet_hours_end || "08:00",

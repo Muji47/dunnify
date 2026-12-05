@@ -5,6 +5,7 @@ import {
   sanitizeMerchantForClient,
   unauthorizedResponse,
 } from "@/lib/auth";
+import { evaluateMerchantBilling } from "@/lib/polar";
 
 export async function GET() {
   try {
@@ -21,11 +22,13 @@ export async function GET() {
     const merchantScheduledCount = allMessages.filter(
       (m) => m.status === "scheduled" && eventIds.has(m.recovery_event_id)
     ).length;
+    const billing = evaluateMerchantBilling(auth.merchant);
 
     return NextResponse.json({
       kpis,
       events,
       merchant: sanitizeMerchantForClient(auth.merchant, auth.isDemo),
+      billing,
       user: auth.user,
       isDemo: auth.isDemo,
       scheduledMessagesCount: merchantScheduledCount,

@@ -37,6 +37,7 @@ import {
   Copy,
   Check,
   Download,
+  CreditCard,
 } from "lucide-react";
 
 export default function DashboardPage() {
@@ -93,6 +94,12 @@ export default function DashboardPage() {
   const [settingsSuccessMessage, setSettingsSuccessMessage] = useState("");
   const [settingsErrorMessage, setSettingsErrorMessage] = useState("");
   const [isDemoMode, setIsDemoMode] = useState(false);
+  const [billing, setBilling] = useState<any>(null);
+  const [isBillingModalOpen, setIsBillingModalOpen] = useState(false);
+  const [upgradingTier, setUpgradingTier] = useState<string | null>(null);
+  const [openingPortal, setOpeningPortal] = useState(false);
+  const [billingError, setBillingError] = useState("");
+  const [billingSuccessBanner, setBillingSuccessBanner] = useState(false);
   const merchantIdRef = useRef<string | null>(null);
   const [timeMachineLoading, setTimeMachineLoading] = useState(false);
   const [timeMachineFeedback, setTimeMachineFeedback] = useState<string | null>(null);
@@ -124,6 +131,7 @@ export default function DashboardPage() {
         setKpis(data.kpis);
         setEvents(data.events);
         setMerchant(data.merchant);
+        setBilling(data.billing || null);
         setIsDemoMode(Boolean(data.isDemo));
         merchantIdRef.current = data.merchant?.id || null;
         if (data.merchant) {
@@ -164,6 +172,22 @@ export default function DashboardPage() {
 
   // Initial fetch and Realtime WebSocket Subscription
   useEffect(() => {
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("billing") === "success") {
+        setBillingSuccessBanner(true);
+        try {
+          confetti({
+            particleCount: 120,
+            spread: 90,
+            origin: { y: 0.5 },
+            colors: ["#10B981", "#34D399", "#059669", "#F8FAFC"],
+          });
+        } catch {
+          // ignore
+        }
+      }
+    }
     fetchData();
 
     const supabase = getSupabaseBrowserClient();
@@ -421,6 +445,44 @@ export default function DashboardPage() {
     }
   };
 
+  const handleStartPlanCheckout = async (planTier: "starter" | "growth" | "scale") => {
+    setUpgradingTier(planTier);
+    setBillingError("");
+    try {
+      const res = await fetch("/api/billing/checkout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ planTier }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.checkoutUrl) {
+        throw new Error(data.error || "Unable to open checkout.");
+      }
+      window.location.href = data.checkoutUrl;
+    } catch (err: any) {
+      setBillingError(err.message || "Checkout initialization failed.");
+    } finally {
+      setUpgradingTier(null);
+    }
+  };
+
+  const handleOpenBillingPortal = async () => {
+    setOpeningPortal(true);
+    setBillingError("");
+    try {
+      const res = await fetch("/api/billing/portal", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok || !data.portalUrl) {
+        throw new Error(data.error || "Unable to open billing portal.");
+      }
+      window.open(data.portalUrl, "_blank", "noopener,noreferrer");
+    } catch (err: any) {
+      setBillingError(err.message || "Could not open billing portal.");
+    } finally {
+      setOpeningPortal(false);
+    }
+  };
+
   const handleProcessDueMessages = async () => {
     try {
       await fetch("/api/scheduler/dunning", { method: "POST" });
@@ -532,7 +594,28 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        <div className="flex items-center space-x-3">
+        <div className="flex items-center space-x-2.5">
+          <button
+            onClick={() => setIsBillingModalOpen(true)}
+            className={`px-3 py-2 rounded-xl text-xs font-bold border transition flex items-center gap-1.5 cursor-pointer ${
+              billing?.status === "active"
+                ? "bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
+                : billing?.status === "expired" || billing?.status === "canceled"
+                ? "bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/40"
+                : "bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border-indigo-500/30"
+            }`}
+            title="Manage Dunnify SaaS Plan & Billing"
+          >
+            <CreditCard className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">
+              {billing?.status === "active"
+                ? `${(merchant?.plan_tier || "growth").toUpperCase()} Plan`
+                : billing?.status === "trialing"
+                ? `Trial (${billing.trialDaysRemaining}d) • Upgrade`
+                : "Upgrade Plan"}
+            </span>
+          </button>
+
           <button
             onClick={() => setIsTestModalOpen(true)}
             className="px-3.5 py-2 rounded-xl text-xs font-bold bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 transition flex items-center gap-1.5 cursor-pointer"
@@ -640,6 +723,44 @@ export default function DashboardPage() {
             </button>
           </div>
         </div>
+
+        {/* Billing Success Banner */}
+        {billingSuccessBanner && (
+          <div className="mb-6 p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-xs font-medium flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+              <div>
+                <strong className="text-emerald-300 font-bold">Subscription Activated!</strong>{" "}
+                Your Dunnify plan is live via Polar.sh and automated WhatsApp dunning is running at full speed.
+              </div>
+            </div>
+            <button
+              onClick={() => setBillingSuccessBanner(false)}
+              className="text-emerald-400 hover:text-emerald-200 text-xs font-bold ml-4"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Expired Subscription Warning Banner */}
+        {billing && !billing.canRunAutomation && (
+          <div className="mb-6 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <AlertCircle className="w-5 h-5 text-amber-400 shrink-0" />
+              <div>
+                <strong className="text-amber-300 font-bold">Automation Paused:</strong>{" "}
+                Your trial or subscription ({billing.status}) has ended. Upgrade a plan to resume automated WhatsApp dunning.
+              </div>
+            </div>
+            <button
+              onClick={() => setIsBillingModalOpen(true)}
+              className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-black font-bold text-xs transition shrink-0 cursor-pointer"
+            >
+              Choose Plan →
+            </button>
+          </div>
+        )}
 
         {/* Time-Machine Notification Banner */}
         {timeMachineFeedback && (
@@ -1513,6 +1634,166 @@ export default function DashboardPage() {
           </div>
         </div>
       )}
+      {/* ------------------------------------------------------------------ */}
+      {/* Plan & Billing Modal (Polar.sh SaaS Subscriptions)                 */}
+      {/* ------------------------------------------------------------------ */}
+      {isBillingModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#111C2E] border border-white/[0.1] rounded-3xl w-full max-w-3xl max-h-[90vh] overflow-y-auto p-6 sm:p-8 shadow-2xl relative">
+            <button
+              onClick={() => setIsBillingModalOpen(false)}
+              className="absolute top-5 right-5 text-slate-400 hover:text-white p-2 rounded-xl bg-white/[0.04]"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-2">
+              <h3 className="text-xl font-bold text-slate-50 flex items-center gap-2">
+                <CreditCard className="w-5 h-5 text-emerald-400" />
+                Dunnify Plan & Billing
+              </h3>
+              <span className="text-[11px] font-mono px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                Powered by Polar.sh • Global Tax Handled
+              </span>
+            </div>
+            <p className="text-xs text-slate-400 mb-6">
+              Current Plan:{" "}
+              <strong className="text-slate-200 uppercase">
+                {merchant?.plan_tier || "growth"}
+              </strong>{" "}
+              • Status:{" "}
+              <strong className="text-emerald-400 uppercase">
+                {billing?.status || merchant?.subscription_status || "trialing"}
+              </strong>
+              {billing?.status === "trialing" && (
+                <span> ({billing.trialDaysRemaining} days remaining in free trial)</span>
+              )}
+            </p>
+
+            {billingError && (
+              <div className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                {billingError}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
+              {[
+                {
+                  tier: "starter" as const,
+                  name: "Starter",
+                  price: "$79",
+                  desc: "For early-stage SaaS founders.",
+                  features: [
+                    "Up to $10,000/mo recovered",
+                    "3-stage WhatsApp dunning",
+                    "1-Click Apple Pay links",
+                    "Email fallback & Quiet Hours",
+                  ],
+                },
+                {
+                  tier: "growth" as const,
+                  name: "Growth",
+                  price: "$149",
+                  popular: true,
+                  desc: "For scaling SaaS & agencies.",
+                  features: [
+                    "Up to $50,000/mo recovered",
+                    "Real-time Slack alerts",
+                    "Accounting CSV audit exports",
+                    "Priority webhook processing",
+                  ],
+                },
+                {
+                  tier: "scale" as const,
+                  name: "Scale",
+                  price: "$299",
+                  desc: "High-volume & enterprise teams.",
+                  features: [
+                    "Unlimited monthly recovery",
+                    "Dedicated WhatsApp number",
+                    "Custom dunning workflows",
+                    "24/7 priority founder support",
+                  ],
+                },
+              ].map((p) => {
+                const isCurrent =
+                  merchant?.plan_tier === p.tier && billing?.status === "active";
+                return (
+                  <div
+                    key={p.tier}
+                    className={`rounded-2xl p-5 flex flex-col justify-between border ${
+                      p.popular
+                        ? "bg-gradient-to-b from-emerald-500/15 via-[#080F1C] to-[#080F1C] border-emerald-500/50"
+                        : "bg-[#080F1C] border-white/[0.08]"
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-sm font-bold text-slate-50">{p.name}</span>
+                        {p.popular && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500 text-black font-black uppercase">
+                            Popular
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-400 mb-4">{p.desc}</p>
+                      <div className="text-3xl font-black text-slate-50 font-mono mb-4">
+                        {p.price}
+                        <span className="text-xs font-normal text-slate-400 font-sans"> /mo</span>
+                      </div>
+                      <ul className="space-y-2 text-[11px] text-slate-300 mb-6">
+                        {p.features.map((f) => (
+                          <li key={f} className="flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            <span>{f}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isCurrent || upgradingTier !== null}
+                      onClick={() => handleStartPlanCheckout(p.tier)}
+                      className={`w-full py-2.5 rounded-xl text-xs font-bold transition cursor-pointer disabled:opacity-50 ${
+                        isCurrent
+                          ? "bg-white/[0.06] text-slate-400 border border-white/[0.08]"
+                          : p.popular
+                          ? "bg-emerald-500 hover:bg-emerald-400 text-black shadow-lg shadow-emerald-500/20"
+                          : "bg-white/10 hover:bg-white/15 text-white"
+                      }`}
+                    >
+                      {isCurrent
+                        ? "Current Active Plan"
+                        : upgradingTier === p.tier
+                        ? "Redirecting to Polar..."
+                        : `Subscribe to ${p.name} →`}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {merchant?.polar_customer_id && (
+              <div className="pt-4 border-t border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-xs text-slate-400">
+                  Already subscribed? Update cards, download VAT invoices, or cancel anytime.
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenBillingPortal}
+                  disabled={openingPortal}
+                  className="px-4 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.1] text-slate-200 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-emerald-400" />
+                  {openingPortal ? "Opening Portal..." : "Manage Billing & Invoices"}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Realtime Floating Toast Stack */}
       <RealtimeToasts
         toasts={toasts}
