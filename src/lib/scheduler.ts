@@ -107,15 +107,20 @@ export async function initiateDunningSequence(
       `[Dunnify Guard] ${isOptedOut ? "Customer opted out of WhatsApp" : "Phone missing"} for ${params.customerName}. Executing emergency email dunning fallback.`
     );
 
+    // Prefer Stripe's official hosted invoice URL directly in emails so customers
+    // see https://invoice.stripe.com/... instead of vercel.app
+    const emailPayUrl = params.hostedInvoiceUrl || actionUrl;
+
     const emailResult = await sendEmergencyDunningEmail({
       to: params.customerEmail,
       customerName: params.customerName,
       amount: params.amount,
       currency: params.currency,
       planName: recoveryEvent.plan_name,
-      payUrl: actionUrl,
+      payUrl: emailPayUrl,
       invoiceId: params.stripeInvoiceId,
       reason: params.failureReason,
+      replyTo: merchant.email,
     });
 
     await db.createDunningMessage({
@@ -128,7 +133,7 @@ export async function initiateDunningSequence(
       scheduled_for: new Date().toISOString(),
       sent_at: emailResult.success ? new Date().toISOString() : undefined,
       body: emailResult.subject,
-      action_url: actionUrl,
+      action_url: emailPayUrl,
       error_message: emailResult.error,
     });
 

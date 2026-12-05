@@ -1,3 +1,5 @@
+import nodemailer from "nodemailer";
+
 export interface EmailDispatchOptions {
   to: string;
   customerName: string;
@@ -7,6 +9,7 @@ export interface EmailDispatchOptions {
   payUrl: string;
   invoiceId: string;
   reason?: string;
+  replyTo?: string;
 }
 
 export interface EmailDispatchResult {
@@ -14,6 +17,7 @@ export interface EmailDispatchResult {
   messageId?: string;
   recipient: string;
   mode: "production" | "sandbox_simulation";
+  provider?: "resend" | "smtp" | "sandbox";
   error?: string;
   subject: string;
   html: string;
@@ -76,47 +80,34 @@ export async function sendEmergencyDunningEmail(
     </html>
   `;
 
-  const resendApiKey = process.env.RESEND_API_KEY;
-  const fromEmail =
-    process.env.RESEND_FROM_EMAIL || "Dunnify Billing Guard <onboarding@resend.dev>";
+  const resendApiKey = process.env.RESEND_API_KEY?.trim();
+  const resendFromEmail =
+    process.env.RESEND_FROM_EMAIL?.trim() || "Dunnify Billing Guard <onboarding@resend.dev>";
+  const hasVerifiedResendDomain =
+    Boolean(resendApiKey) && !resendFromEmail.toLowerCase().includes("onboarding@resend.dev");
 
-  if (resendApiKey) {
+  const smtpUser = process.env.SMTP_USER?.trim();
+  const smtpAppPassword = process.env.SMTP_APP_PASSWORD?.replace(/\s+/g, "").trim();
+  const hasSmtp = Boolean(smtpUser && smtpAppPassword);
+
+  const sendViaResend = async (fromAddress: string): Promise<EmailDispatchResult> => {
     try {
-      let res = await fetch("https://api.resend.com/emails", {
+      const res = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${resendApiKey}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          from: fromEmail,
+          from: fromAddress,
           to: [options.to],
+          reply_to: options.replyTo || undefined,
           subject,
           html,
         }),
       });
 
-      let data: any = await res.json().catch(() => ({}));
-
-      // If a custom domain isn't verified yet on Resend, only retry onboarding@resend.dev
-      // if the failure wasn't already a sandbox recipient restriction.
-      if (!res.ok && fromEmail !== "Dunnify Billing Guard <onboarding@resend.dev>") {
-        res = await fetch("https://api.resend.com/emails", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${resendApiKey}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            from: "Dunnify Billing Guard <onboarding@resend.dev>",
-            to: [options.to],
-            subject,
-            html,
-          }),
-        });
-        data = await res.json().catch(() => ({}));
-      }
-
+      const data: any = await res.json().catch(() => ({}));
       if (res.ok) {
         console.log(`[Dunnify Emergency Email] Resend delivered to ${options.to} (id: ${data.id})`);
         return {
@@ -124,6 +115,7 @@ export async function sendEmergencyDunningEmail(
           messageId: data.id,
           recipient: options.to,
           mode: "production",
+          provider: "resend",
           subject,
           html,
         };
@@ -136,6 +128,7 @@ export async function sendEmergencyDunningEmail(
         success: false,
         recipient: options.to,
         mode: "production",
+        provider: "resend",
         error: errorMessage,
         subject,
         html,
@@ -147,14 +140,84 @@ export async function sendEmergencyDunningEmail(
         success: false,
         recipient: options.to,
         mode: "production",
+        provider: "resend",
         error: errorMessage,
         subject,
         html,
       };
     }
+  };
+
+  const sendViaSmtp = async (): Promise<EmailDispatchResult> => {
+    try {
+      const smtpHost = process.env.SMTP_HOST?.trim() || "smtp.gmail.com";
+      const smtpPort = Number(process.env.SMTP_PORT || "465");
+      const fromName = process.env.SMTP_FROM_NAME?.trim() || "Dunnify Billing Guard";
+
+      const transporter = nodemailer.createTransport({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpPort === 465,
+        auth: {
+          user: smtpUser,
+          pass: smtpAppPassword,
+        },
+      });
+
+      const info = await transporter.sendMail({
+        from: `"${fromName}" <${smtpUser}>`,
+        to: options.to,
+        replyTo: options.replyTo || process.env.SMTP_REPLY_TO?.trim() || smtpUser,
+        subject,
+        html,
+        text: `Hi ${options.customerName},\n\nYour scheduled renewal payment of ${formattedAmount} for ${options.planName} was declined (${options.reason || "Card update required"}).\n\nUpdate your payment method here: ${options.payUrl}\n\nInvoice reference: ${options.invoiceId}`,
+      });
+
+      console.log(`[Dunnify Emergency Email] SMTP delivered to ${options.to} (id: ${info.messageId})`);
+      return {
+        success: true,
+        messageId: info.messageId,
+        recipient: options.to,
+        mode: "production",
+        provider: "smtp",
+        subject,
+        html,
+      };
+    } catch (err: any) {
+      const errorMessage = err?.message || "SMTP delivery failed";
+      console.error("[Dunnify Emergency Email] SMTP error:", errorMessage);
+      return {
+        success: false,
+        recipient: options.to,
+        mode: "production",
+        provider: "smtp",
+        error: errorMessage,
+        subject,
+        html,
+      };
+    }
+  };
+
+  // Priority 1: Verified custom-domain Resend (auto-used once custom domain is verified)
+  if (hasVerifiedResendDomain) {
+    const resendResult = await sendViaResend(resendFromEmail);
+    if (resendResult.success || !hasSmtp) {
+      return resendResult;
+    }
+    console.warn("[Dunnify Emergency Email] Custom-domain Resend failed, falling back to SMTP...");
   }
 
-  // Sandbox simulation mode
+  // Priority 2: Gmail / Custom SMTP (delivers to any external recipient worldwide with $0 domain cost)
+  if (hasSmtp) {
+    return await sendViaSmtp();
+  }
+
+  // Priority 3: Resend sandbox sender (onboarding@resend.dev — only reaches owner email)
+  if (resendApiKey) {
+    return await sendViaResend(resendFromEmail);
+  }
+
+  // Sandbox simulation mode (only when no live email provider is configured)
   console.log(`[Dunnify Emergency Email Fallback] To: ${options.to}`);
   console.log(`Subject: ${subject}`);
   console.log(`Action Link: ${options.payUrl}`);
@@ -164,6 +227,7 @@ export async function sendEmergencyDunningEmail(
     messageId: `email_sim_${Date.now()}`,
     recipient: options.to,
     mode: "sandbox_simulation",
+    provider: "sandbox",
     subject,
     html,
   };
