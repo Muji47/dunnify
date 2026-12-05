@@ -35,50 +35,33 @@ export async function sendEmergencyDunningEmail(
     currency: options.currency,
   }).format(options.amount);
 
-  const subject = `Action Required: Payment issue for your ${options.planName} subscription (${formattedAmount})`;
+  const subject = `Renewal reminder for your ${options.planName} subscription`;
 
-  const html = `
-    <!DOCTYPE html>
-    <html>
-      <head>
-        <meta charset="utf-8">
-        <style>
-          body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #080F1C; color: #F8FAFC; padding: 40px 20px; }
-          .container { max-width: 560px; margin: 0 auto; background-color: #111C2E; border: 1px solid rgba(255,255,255,0.08); border-radius: 16px; padding: 32px; }
-          .logo { font-size: 20px; font-weight: 800; color: #10B981; margin-bottom: 24px; letter-spacing: -0.5px; }
-          .title { font-size: 22px; font-weight: 700; margin-bottom: 16px; color: #F8FAFC; }
-          .amount-box { background-color: rgba(244, 63, 94, 0.1); border: 1px solid rgba(244, 63, 94, 0.3); border-radius: 12px; padding: 16px; margin: 20px 0; }
-          .amount-text { font-size: 28px; font-weight: 800; color: #FB7185; }
-          .desc { font-size: 15px; color: #94A3B8; line-height: 1.6; margin-bottom: 28px; }
-          .cta-btn { display: inline-block; background-color: #10B981; color: #080F1C; font-size: 15px; font-weight: 700; text-decoration: none; padding: 14px 28px; border-radius: 10px; }
-          .footer { margin-top: 32px; font-size: 12px; color: #64748B; border-top: 1px solid rgba(255,255,255,0.06); padding-top: 20px; }
-        </style>
-      </head>
-      <body>
-        <div class="container">
-          <div class="logo">Dunnify Billing Guard</div>
-          <div class="title">Your Subscription Payment Needs Attention</div>
-          <p class="desc">
-            Hi ${options.customerName},<br><br>
-            Your scheduled renewal payment for <strong>${options.planName}</strong> was temporarily declined by your bank card issuer (${options.reason || "Soft decline / Card update required"}).
-          </p>
-          <div class="amount-box">
-            <div style="font-size: 12px; text-transform: uppercase; color: #94A3B8; margin-bottom: 4px;">Declined Amount</div>
-            <div class="amount-text">${formattedAmount}</div>
-          </div>
-          <p class="desc">
-            To prevent any interruption to your service, please tap below to update your payment method in under 10 seconds via Apple Pay, Google Pay, or card.
-          </p>
-          <div style="text-align: center; margin: 30px 0;">
-            <a href="${options.payUrl}" class="cta-btn">Update Payment Method (1-Click)</a>
-          </div>
-          <div class="footer">
-            Invoice reference: ${options.invoiceId} • Protected by 256-bit bank encryption via Stripe
-          </div>
-        </div>
-      </body>
-    </html>
-  `;
+  const html = `<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+  </head>
+  <body style="margin:0;padding:32px 16px;background-color:#F8FAFC;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0F172A;">
+    <div style="max-width:540px;margin:0 auto;background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:12px;padding:32px;">
+      <div style="font-size:16px;font-weight:700;color:#0F172A;margin-bottom:20px;">Dunnify Billing</div>
+      <p style="font-size:15px;line-height:1.6;color:#334155;margin:0 0 16px;">Hi ${options.customerName},</p>
+      <p style="font-size:15px;line-height:1.6;color:#334155;margin:0 0 20px;">
+        We were unable to process your latest renewal of <strong>${formattedAmount}</strong> for <strong>${options.planName}</strong>${options.reason ? ` (${options.reason})` : ""}.
+      </p>
+      <p style="font-size:15px;line-height:1.6;color:#334155;margin:0 0 24px;">
+        To keep your subscription active without interruption, please review your invoice and update your card details below:
+      </p>
+      <div style="margin:24px 0;">
+        <a href="${options.payUrl}" style="display:inline-block;background-color:#10B981;color:#FFFFFF;font-size:14px;font-weight:600;text-decoration:none;padding:12px 24px;border-radius:8px;">Review Invoice</a>
+      </div>
+      <p style="font-size:13px;line-height:1.5;color:#64748B;margin:24px 0 0;border-top:1px solid #F1F5F9;padding-top:16px;">
+        Invoice ID: ${options.invoiceId}<br>
+        If you have already updated your payment details, you can safely ignore this note or reply directly to this email for help.
+      </p>
+    </div>
+  </body>
+</html>`;
 
   const resendApiKey = process.env.RESEND_API_KEY?.trim();
   const resendFromEmail =
@@ -164,13 +147,16 @@ export async function sendEmergencyDunningEmail(
         },
       });
 
+      const resolvedReplyTo = options.replyTo || process.env.SMTP_REPLY_TO?.trim();
       const info = await transporter.sendMail({
         from: `"${fromName}" <${smtpUser}>`,
         to: options.to,
-        replyTo: options.replyTo || process.env.SMTP_REPLY_TO?.trim() || smtpUser,
+        ...(resolvedReplyTo && resolvedReplyTo.toLowerCase() !== smtpUser?.toLowerCase()
+          ? { replyTo: resolvedReplyTo }
+          : {}),
         subject,
         html,
-        text: `Hi ${options.customerName},\n\nYour scheduled renewal payment of ${formattedAmount} for ${options.planName} was declined (${options.reason || "Card update required"}).\n\nUpdate your payment method here: ${options.payUrl}\n\nInvoice reference: ${options.invoiceId}`,
+        text: `Hi ${options.customerName},\n\nWe were unable to process your latest renewal of ${formattedAmount} for ${options.planName}${options.reason ? ` (${options.reason})` : ""}.\n\nPlease review your invoice here: ${options.payUrl}\n\nInvoice ID: ${options.invoiceId}`,
       });
 
       console.log(`[Dunnify Emergency Email] SMTP delivered to ${options.to} (id: ${info.messageId})`);
