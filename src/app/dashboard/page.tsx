@@ -7,6 +7,7 @@ import confetti from "canvas-confetti";
 import { Logo } from "@/components/brand/Logo";
 import { getSupabaseBrowserClient } from "@/lib/supabase-client";
 import { RealtimeToasts, DashboardToast } from "@/components/dashboard/RealtimeToasts";
+import { RecoveryAnalytics } from "@/components/dashboard/RecoveryAnalytics";
 import {
   DollarSign,
   TrendingUp,
@@ -841,6 +842,9 @@ export default function DashboardPage() {
             </div>
           </div>
         </div>
+
+        {/* Visual Recovery Analytics & Stage Funnel */}
+        <RecoveryAnalytics events={events} kpis={kpis} />
 
         {/* Live Recovery Table Container */}
         <div className="bg-[#111C2E] border border-white/[0.08] rounded-2xl shadow-2xl overflow-hidden">
