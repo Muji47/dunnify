@@ -77,25 +77,47 @@ export async function sendEmergencyDunningEmail(
   `;
 
   const resendApiKey = process.env.RESEND_API_KEY;
+  const fromEmail =
+    process.env.RESEND_FROM_EMAIL || "Dunnify Billing Guard <onboarding@resend.dev>";
 
   if (resendApiKey) {
     try {
-      const res = await fetch("https://api.resend.com/emails", {
+      let res = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${resendApiKey}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          from: "Dunnify Billing <billing@dunnify.com>",
+          from: fromEmail,
           to: [options.to],
           subject,
           html,
         }),
       });
 
-      const data = await res.json();
+      let data = await res.json();
+
+      // If custom domain isn't verified yet on Resend, fall back to onboarding@resend.dev
+      if (!res.ok && fromEmail !== "Dunnify Billing Guard <onboarding@resend.dev>") {
+        res = await fetch("https://api.resend.com/emails", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${resendApiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            from: "Dunnify Billing Guard <onboarding@resend.dev>",
+            to: [options.to],
+            subject,
+            html,
+          }),
+        });
+        data = await res.json();
+      }
+
       if (res.ok) {
+        console.log(`[Dunnify Emergency Email] Resend delivered to ${options.to} (id: ${data.id})`);
         return {
           success: true,
           messageId: data.id,
@@ -104,6 +126,8 @@ export async function sendEmergencyDunningEmail(
           subject,
           html,
         };
+      } else {
+        console.warn("[Dunnify Emergency Email] Resend rejected:", res.status, data);
       }
     } catch (err: any) {
       console.error("[Dunnify Emergency Email] Resend API error:", err);
