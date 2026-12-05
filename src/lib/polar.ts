@@ -128,30 +128,56 @@ export async function createPolarCheckoutSession(params: {
     process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app"
   ).replace(/\/$/, "");
 
-  const res = await fetch(`${getPolarApiBase()}/checkouts/`, {
+  const payload: Record<string, any> = {
+    products: [plan.productId],
+    success_url:
+      params.successUrl ||
+      `${appUrl}/dashboard?billing=success&plan=${plan.tier}&checkout_id={CHECKOUT_ID}`,
+    metadata: {
+      merchant_id: params.merchantId,
+      plan_tier: plan.tier,
+    },
+  };
+
+  if (params.customerName) {
+    payload.customer_name = params.customerName;
+  }
+  if (params.customerEmail) {
+    payload.customer_email = params.customerEmail;
+  }
+
+  let res = await fetch(`${getPolarApiBase()}/checkouts/`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({
-      products: [plan.productId],
-      success_url:
-        params.successUrl ||
-        `${appUrl}/dashboard?billing=success&plan=${plan.tier}&checkout_id={CHECKOUT_ID}`,
-      customer_email: params.customerEmail,
-      customer_name: params.customerName,
-      metadata: {
-        merchant_id: params.merchantId,
-        plan_tier: plan.tier,
-      },
-    }),
+    body: JSON.stringify(payload),
   });
 
-  const data = await res.json().catch(() => ({}));
+  let data = await res.json().catch(() => ({}));
+
+  // Polar performs DNS MX validation on customer_email; if a demo/unverified domain fails 422,
+  // retry without prefilling customer_email so the buyer enters their email directly on Checkout.
+  if (res.status === 422 && payload.customer_email) {
+    delete payload.customer_email;
+    res = await fetch(`${getPolarApiBase()}/checkouts/`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    data = await res.json().catch(() => ({}));
+  }
+
   if (!res.ok || !data.url) {
+    const detailMsg = Array.isArray(data.detail)
+      ? data.detail.map((d: any) => d.msg || JSON.stringify(d)).join("; ")
+      : data.detail;
     throw new Error(
-      data.detail || data.error_description || "Failed to create Polar checkout session."
+      detailMsg || data.error_description || "Failed to create Polar checkout session."
     );
   }
 
