@@ -126,7 +126,7 @@ export async function initiateDunningSequence(
       status: emailResult.success ? "delivered" : "failed",
       message_id: emailResult.messageId,
       scheduled_for: new Date().toISOString(),
-      sent_at: new Date().toISOString(),
+      sent_at: emailResult.success ? new Date().toISOString() : undefined,
       body: emailResult.subject,
       action_url: actionUrl,
       error_message: emailResult.error,
