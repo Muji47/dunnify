@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { db } from "@/lib/db";
 import { cookies } from "next/headers";
+import { sanitizeMerchantForClient } from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
   try {
@@ -15,6 +16,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const allowedTiers = ["starter", "growth", "scale"] as const;
+    const safeTier = allowedTiers.includes(planTier) ? planTier : "growth";
+
     const supabase = await createClient();
     const { data, error } = await supabase.auth.signUp({
       email,
@@ -23,7 +27,7 @@ export async function POST(req: NextRequest) {
         data: {
           name,
           company_name: companyName || `${name}'s Company`,
-          plan_tier: planTier || "growth",
+          plan_tier: safeTier,
         },
       },
     });
@@ -32,29 +36,26 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    // Provision multi-tenant merchant record in database
+    // Provision dedicated multi-tenant merchant record in database
     const merchant = await db.createMerchant({
       id: data.user?.id,
       email,
       name,
       company_name: companyName || `${name}'s Company`,
-      plan_tier: planTier || "growth",
+      plan_tier: safeTier,
     });
 
-    // Automatically set active demo cookie if email confirmation is enabled on Supabase project
+    // Clear demo cookie if a real Supabase session was issued
     const cookieStore = await cookies();
-    cookieStore.set("dunnify_demo_session", "true", {
-      path: "/",
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      maxAge: 60 * 60 * 24 * 7,
-    });
+    if (data.session) {
+      cookieStore.delete("dunnify_demo_session");
+    }
 
     return NextResponse.json({
       success: true,
+      requiresEmailConfirmation: !data.session,
       user: data.user,
-      merchant,
+      merchant: sanitizeMerchantForClient(merchant, false),
       session: data.session,
     });
   } catch (err: any) {

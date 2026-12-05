@@ -91,6 +91,9 @@ export default function DashboardPage() {
   });
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSuccessMessage, setSettingsSuccessMessage] = useState("");
+  const [settingsErrorMessage, setSettingsErrorMessage] = useState("");
+  const [isDemoMode, setIsDemoMode] = useState(false);
+  const merchantIdRef = useRef<string | null>(null);
   const [timeMachineLoading, setTimeMachineLoading] = useState(false);
   const [timeMachineFeedback, setTimeMachineFeedback] = useState<string | null>(null);
   const [testingStripe, setTestingStripe] = useState(false);
@@ -112,11 +115,17 @@ export default function DashboardPage() {
   const fetchData = useCallback(async () => {
     try {
       const res = await fetch("/api/dashboard/stats");
+      if (res.status === 401) {
+        router.push("/login?redirect=/dashboard");
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         setKpis(data.kpis);
         setEvents(data.events);
         setMerchant(data.merchant);
+        setIsDemoMode(Boolean(data.isDemo));
+        merchantIdRef.current = data.merchant?.id || null;
         if (data.merchant) {
           setSettingsForm({
             quiet_hours_enabled: data.merchant.quiet_hours_enabled ?? true,
@@ -135,7 +144,7 @@ export default function DashboardPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [router]);
 
   const openTimeline = useCallback(async (event: any) => {
     setSelectedEventForTimeline(event);
@@ -169,6 +178,12 @@ export default function DashboardPage() {
         "postgres_changes",
         { event: "*", schema: "public", table: "recovery_events" },
         (payload) => {
+          const record = (payload.new || payload.old) as any;
+          // Multi-tenant Realtime filter: ignore events belonging to other merchants
+          if (merchantIdRef.current && record?.merchant_id && record.merchant_id !== merchantIdRef.current) {
+            return;
+          }
+
           console.log("[Supabase Realtime recovery_events]", payload.eventType, payload);
           setRealtimeEventCount((prev) => prev + 1);
 
@@ -319,19 +334,25 @@ export default function DashboardPage() {
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingSettings(true);
+    setSettingsErrorMessage("");
+    setSettingsSuccessMessage("");
     try {
       const res = await fetch("/api/dashboard/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(settingsForm),
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setSettingsSuccessMessage("Settings saved successfully!");
         setTimeout(() => setSettingsSuccessMessage(""), 3000);
         await fetchData();
+      } else {
+        setSettingsErrorMessage(data.error || "Unable to save settings.");
       }
     } catch (err) {
       console.error(err);
+      setSettingsErrorMessage("Network error saving settings.");
     } finally {
       setSavingSettings(false);
     }
@@ -1154,6 +1175,26 @@ export default function DashboardPage() {
             <p className="text-xs text-slate-400 mb-6">
               Connect your Stripe account via restricted read-only credentials (no OAuth review required) and Meta WhatsApp API.
             </p>
+
+            {isDemoMode && (
+              <div className="mb-4 p-3 bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs rounded-xl flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                <div>
+                  <strong className="font-bold">Read-Only Demo Mode:</strong> Integration secrets are hidden and locked in Founder Demo mode.{" "}
+                  <Link href="/signup" className="underline text-amber-200 hover:text-white">
+                    Create a free merchant account
+                  </Link>{" "}
+                  to save your own Stripe, Meta WhatsApp, and Slack keys.
+                </div>
+              </div>
+            )}
+
+            {settingsErrorMessage && (
+              <div className="mb-4 p-3 bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs rounded-xl flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                {settingsErrorMessage}
+              </div>
+            )}
 
             {settingsSuccessMessage && (
               <div className="mb-4 p-3 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs rounded-xl flex items-center gap-2">

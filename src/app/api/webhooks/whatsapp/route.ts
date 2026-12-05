@@ -1,9 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
+import crypto from "crypto";
 import { db } from "@/lib/db";
 import { sendWhatsAppDunningMessage } from "@/lib/whatsapp";
 
 // Default fallback verify token if not configured in env
 const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || "dunnify_meta_verify_token_2026";
+
+function verifyMetaSignature(rawBody: string, signatureHeader: string | null): boolean {
+  const appSecret = process.env.META_APP_SECRET;
+  // If META_APP_SECRET is configured, strictly require valid X-Hub-Signature-256 HMAC
+  if (!appSecret) return true;
+  if (!signatureHeader || !signatureHeader.startsWith("sha256=")) return false;
+
+  const expected =
+    "sha256=" +
+    crypto.createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex");
+
+  const sigBuf = Buffer.from(signatureHeader, "utf8");
+  const expBuf = Buffer.from(expected, "utf8");
+  if (sigBuf.length !== expBuf.length) return false;
+
+  return crypto.timingSafeEqual(sigBuf, expBuf);
+}
 
 /**
  * GET Handler: Meta Webhook Verification Handshake
@@ -37,7 +55,15 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
+    const rawBody = await req.text();
+    const hubSignature = req.headers.get("x-hub-signature-256");
+
+    if (!verifyMetaSignature(rawBody, hubSignature)) {
+      console.warn("[Meta WhatsApp Webhook] Rejected invalid X-Hub-Signature-256.");
+      return NextResponse.json({ error: "Invalid Meta signature" }, { status: 401 });
+    }
+
+    const body = JSON.parse(rawBody);
 
     if (body.object !== "whatsapp_business_account") {
       return NextResponse.json({ error: "Invalid webhook object" }, { status: 400 });

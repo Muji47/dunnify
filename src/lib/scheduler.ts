@@ -293,7 +293,7 @@ export async function triggerCircuitBreaker(stripeInvoiceId: string, recoveredAm
 /**
  * Processes scheduled messages that are due for delivery.
  */
-export async function processDueScheduledMessages(): Promise<{
+export async function processDueScheduledMessages(merchantId?: string): Promise<{
   processedCount: number;
   results: any[];
 }> {
@@ -307,6 +307,9 @@ export async function processDueScheduledMessages(): Promise<{
 
   for (const msg of dueMessages) {
     const event = await db.getRecoveryEventById(msg.recovery_event_id);
+    if (merchantId && event && event.merchant_id && event.merchant_id !== merchantId) {
+      continue;
+    }
     if (!event || event.status === "RECOVERED" || event.whatsapp_opted_out) {
       // Circuit breaker & opt-out safety: if already recovered or opted out, cancel
       await db.updateDunningMessage(msg.id, { status: "cancelled" });

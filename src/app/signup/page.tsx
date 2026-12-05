@@ -27,11 +27,13 @@ export default function SignupPage() {
   const [planTier, setPlanTier] = useState<"starter" | "growth" | "scale">("growth");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [confirmationMessage, setConfirmationMessage] = useState("");
 
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setError("");
+    setConfirmationMessage("");
 
     try {
       const res = await fetch("/api/auth/signup", {
@@ -49,6 +51,13 @@ export default function SignupPage() {
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || "Signup failed");
+      }
+
+      if (data.requiresEmailConfirmation) {
+        setConfirmationMessage(
+          `Account created! Please check ${email} and click the verification link, then sign in.`
+        );
+        return;
       }
 
       router.push("/dashboard");
@@ -96,6 +105,22 @@ export default function SignupPage() {
               Setup takes 2 minutes. Eliminate involuntary churn with automated WhatsApp dunning sequences.
             </p>
           </div>
+
+          {confirmationMessage && (
+            <div className="mb-6 p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-medium flex flex-col gap-2">
+              <div className="flex items-center gap-2 font-bold">
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                <span>Verify Your Email</span>
+              </div>
+              <p className="text-slate-300 leading-relaxed">{confirmationMessage}</p>
+              <Link
+                href="/login"
+                className="text-emerald-400 font-bold hover:text-emerald-300 underline w-fit"
+              >
+                Go to Sign In →
+              </Link>
+            </div>
+          )}
 
           {error && (
             <div className="mb-6 p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center gap-2.5">

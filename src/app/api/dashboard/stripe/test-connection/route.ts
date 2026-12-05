@@ -1,18 +1,36 @@
 import { NextRequest, NextResponse } from "next/server";
 import Stripe from "stripe";
 import { db } from "@/lib/db";
+import {
+  getAuthenticatedMerchant,
+  isMaskedSecret,
+  unauthorizedResponse,
+  demoReadOnlyResponse,
+} from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await getAuthenticatedMerchant();
+    if (!auth.authenticated || !auth.merchant) {
+      return unauthorizedResponse();
+    }
+
     const body = await req.json().catch(() => ({}));
-    const merchant = await db.getMerchant();
+    const merchant = auth.merchant;
 
-    const restrictedKey =
-      body.stripeRestrictedKey ||
-      merchant.stripe_restricted_key ||
-      process.env.STRIPE_SECRET_KEY;
+    if (auth.isDemo && body.saveKey) {
+      return demoReadOnlyResponse();
+    }
 
-    if (!restrictedKey || restrictedKey.trim().length === 0) {
+    // If user didn't edit the masked field, test their already-stored merchant key
+    const submittedKey =
+      typeof body.stripeRestrictedKey === "string" && !isMaskedSecret(body.stripeRestrictedKey)
+        ? body.stripeRestrictedKey.trim()
+        : "";
+
+    const restrictedKey = submittedKey || merchant.stripe_restricted_key || "";
+
+    if (!restrictedKey) {
       return NextResponse.json(
         {
           success: false,
@@ -22,10 +40,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const trimmedKey = restrictedKey.trim();
-
     // Support simulated sandbox testing key
-    if (trimmedKey === "rk_test_dunnify_demo" || trimmedKey.startsWith("rk_mock_")) {
+    if (restrictedKey === "rk_test_dunnify_demo" || restrictedKey.startsWith("rk_mock_")) {
       return NextResponse.json({
         success: true,
         status: "connected",
@@ -37,20 +53,23 @@ export async function POST(req: NextRequest) {
 
     // Live Stripe API Verification
     try {
-      const stripe = new Stripe(trimmedKey, {
+      const stripe = new Stripe(restrictedKey, {
         apiVersion: "2025-02-24.acacia" as any,
       });
 
-      // Test read-only permission for invoices
       const invoiceTest = await stripe.invoices.list({ limit: 1 });
-      const isLiveMode = trimmedKey.startsWith("rk_live_") || trimmedKey.startsWith("sk_live_");
+      const isLiveMode = restrictedKey.startsWith("rk_live_") || restrictedKey.startsWith("sk_live_");
 
-      // Save verified key to merchant if requested
-      if (body.saveKey) {
-        await db.updateMerchantSettings(merchant.id, {
-          stripe_restricted_key: trimmedKey,
-          stripe_webhook_secret: body.stripeWebhookSecret || merchant.stripe_webhook_secret,
-        });
+      if (body.saveKey && !auth.isDemo) {
+        const updates: any = { stripe_restricted_key: restrictedKey };
+        if (
+          typeof body.stripeWebhookSecret === "string" &&
+          body.stripeWebhookSecret.trim() &&
+          !isMaskedSecret(body.stripeWebhookSecret)
+        ) {
+          updates.stripe_webhook_secret = body.stripeWebhookSecret.trim();
+        }
+        await db.updateMerchantSettings(merchant.id, updates);
       }
 
       return NextResponse.json({

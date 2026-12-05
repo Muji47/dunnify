@@ -1,32 +1,34 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { createClient } from "@/lib/supabase/server";
+import {
+  getAuthenticatedMerchant,
+  sanitizeMerchantForClient,
+  unauthorizedResponse,
+} from "@/lib/auth";
 
 export async function GET() {
   try {
-    const supabase = await createClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    let merchant = null;
-    if (user?.email) {
-      merchant = await db.getMerchantByEmail(user.email);
-    }
-    if (!merchant) {
-      merchant = await db.getMerchant();
+    const auth = await getAuthenticatedMerchant();
+    if (!auth.authenticated || !auth.merchant) {
+      return unauthorizedResponse();
     }
 
-    const kpis = await db.getDashboardKPIs();
-    const events = await db.listRecoveryEvents();
+    const merchantId = auth.merchant.id;
+    const kpis = await db.getDashboardKPIs(merchantId);
+    const events = await db.listRecoveryEvents({ merchant_id: merchantId });
+    const eventIds = new Set(events.map((e) => e.id));
     const allMessages = await db.listAllMessages();
+    const merchantScheduledCount = allMessages.filter(
+      (m) => m.status === "scheduled" && eventIds.has(m.recovery_event_id)
+    ).length;
 
     return NextResponse.json({
       kpis,
       events,
-      merchant,
-      user: user || null,
-      scheduledMessagesCount: allMessages.filter((m) => m.status === "scheduled").length,
+      merchant: sanitizeMerchantForClient(auth.merchant, auth.isDemo),
+      user: auth.user,
+      isDemo: auth.isDemo,
+      scheduledMessagesCount: merchantScheduledCount,
     });
   } catch (error: any) {
     return NextResponse.json({ error: error.message }, { status: 500 });

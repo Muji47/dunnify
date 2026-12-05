@@ -709,12 +709,23 @@ export default function Home() {
 
       {/* Footer */}
       <footer className="border-t border-white/[0.08] py-12 text-center text-xs text-slate-500">
-        <div className="max-w-7xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div className="max-w-7xl mx-auto px-6 flex flex-col md:flex-row items-center justify-between gap-4">
           <div className="flex items-center gap-2">
             <Logo size="sm" />
             <span className="text-slate-400 font-medium">— The WhatsApp-First Dunning Engine</span>
           </div>
-          <div>© 2026 Dunnify Technologies. All rights reserved. Built for Stripe merchants worldwide.</div>
+          <div className="flex items-center gap-5 text-slate-400">
+            <Link href="/privacy" className="hover:text-emerald-400 transition">
+              Privacy Policy
+            </Link>
+            <Link href="/terms" className="hover:text-emerald-400 transition">
+              Terms of Service
+            </Link>
+            <Link href="/refund-policy" className="hover:text-emerald-400 transition">
+              Refund Policy
+            </Link>
+          </div>
+          <div>© 2026 Dunnify Technologies. All rights reserved.</div>
         </div>
       </footer>
     </div>

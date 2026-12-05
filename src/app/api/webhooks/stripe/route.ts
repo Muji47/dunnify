@@ -26,16 +26,32 @@ export async function POST(req: NextRequest) {
 
     let event: any;
 
-    if (webhookSecret && signature && stripeClient) {
+    // STRICT SECURITY: When a webhook signing secret is configured (always true in production),
+    // require and cryptographically verify the stripe-signature header. Never accept unsigned JSON.
+    if (webhookSecret) {
+      if (!signature) {
+        console.warn("[Dunnify Webhook] Rejected unsigned request (missing stripe-signature header).");
+        return NextResponse.json(
+          { error: "Missing stripe-signature header" },
+          { status: 401 }
+        );
+      }
+
+      const verifier = stripeClient || new Stripe("sk_test_verifier_placeholder");
       try {
-        event = stripeClient.webhooks.constructEvent(body, signature, webhookSecret);
+        event = verifier.webhooks.constructEvent(body, signature, webhookSecret);
         console.log("[Dunnify Webhook] Stripe signature cryptographically verified!");
       } catch (err: any) {
         console.error(`[Dunnify] Webhook signature verification failed: ${err.message}`);
-        return NextResponse.json({ error: "Invalid signature" }, { status: 400 });
+        return NextResponse.json({ error: "Invalid Stripe signature" }, { status: 400 });
       }
+    } else if (process.env.NODE_ENV === "production") {
+      return NextResponse.json(
+        { error: "Stripe webhook signing secret is not configured for this workspace." },
+        { status: 500 }
+      );
     } else {
-      // In development, testing, or simulation mode, parse the body directly
+      // Local dev only (when no STRIPE_WEBHOOK_SECRET is configured)
       try {
         event = JSON.parse(body);
       } catch {
@@ -51,7 +67,12 @@ export async function POST(req: NextRequest) {
         const payload = parseFailedInvoice(invoice);
 
         // If Stripe invoice omitted phone number, enrich directly from Stripe Customer API
-        if (!payload.customerPhone && stripeClient && payload.customerId && payload.customerId.startsWith("cus_")) {
+        if (
+          !payload.customerPhone &&
+          stripeClient &&
+          payload.customerId &&
+          payload.customerId.startsWith("cus_")
+        ) {
           try {
             const customer = await stripeClient.customers.retrieve(payload.customerId);
             if (!("deleted" in customer && customer.deleted)) {
@@ -64,7 +85,10 @@ export async function POST(req: NextRequest) {
               }
             }
           } catch (custErr: any) {
-            console.warn(`[Dunnify Webhook] Could not enrich customer ${payload.customerId}:`, custErr.message);
+            console.warn(
+              `[Dunnify Webhook] Could not enrich customer ${payload.customerId}:`,
+              custErr.message
+            );
           }
         }
 
@@ -72,7 +96,6 @@ export async function POST(req: NextRequest) {
           `[Dunnify Alert] Payment failed for ${payload.customerName} (${payload.customerEmail}): ${payload.amount} ${payload.currency}`
         );
 
-        // Schedule Multi-Stage Dunning Sequence (creates & inserts into recovery_events table)
         const sequenceResult = await initiateDunningSequence({
           merchantId: merchant?.id,
           stripeInvoiceId: payload.invoiceId,
@@ -87,7 +110,6 @@ export async function POST(req: NextRequest) {
           planName: payload.planName,
         });
 
-        // Fetch saved record directly from DB to verify persistence
         const savedRecord = await db.getRecoveryEventById(sequenceResult.recoveryEvent.id);
 
         return NextResponse.json({
@@ -110,15 +132,17 @@ export async function POST(req: NextRequest) {
           `[Dunnify Success] Payment succeeded for invoice ${invoice.id}: +$${amount || 0} RECOVERED!`
         );
 
-        // Trigger Circuit Breaker to transition status to RECOVERED
         const circuitBreakerResult = await triggerCircuitBreaker(invoice.id, amount);
 
-        // If event wasn't in DB yet, create it directly as RECOVERED
         let savedRecord = await db.getRecoveryEventByInvoiceId(invoice.id);
         if (!savedRecord) {
           savedRecord = await db.createRecoveryEvent({
+            merchant_id: merchant?.id,
             stripe_invoice_id: invoice.id,
-            stripe_customer_id: typeof invoice.customer === "string" ? invoice.customer : invoice.customer?.id || "cus_default",
+            stripe_customer_id:
+              typeof invoice.customer === "string"
+                ? invoice.customer
+                : invoice.customer?.id || "cus_default",
             customer_name: invoice.customer_name || "Stripe Subscriber",
             customer_email: invoice.customer_email || "billing@example.com",
             customer_phone: invoice.customer_phone || undefined,

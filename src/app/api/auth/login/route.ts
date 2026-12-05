@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { db } from "@/lib/db";
 import { cookies } from "next/headers";
+import { sanitizeMerchantForClient } from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
   try {
@@ -10,7 +11,7 @@ export async function POST(req: NextRequest) {
 
     const cookieStore = await cookies();
 
-    // 1-Click Founder Demo Login
+    // 1-Click Founder Demo Login (strictly read-only for integration secrets)
     if (isDemo) {
       cookieStore.set("dunnify_demo_session", "true", {
         path: "/",
@@ -24,7 +25,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         success: true,
         isDemo: true,
-        merchant: founder,
+        merchant: sanitizeMerchantForClient(founder, true),
       });
     }
 
@@ -34,6 +35,9 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
+
+    // Clear any lingering demo cookie when logging in as a real merchant
+    cookieStore.delete("dunnify_demo_session");
 
     const supabase = await createClient();
     const { data, error } = await supabase.auth.signInWithPassword({
@@ -45,7 +49,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: error.message }, { status: 401 });
     }
 
-    // Resolve or sync merchant record
+    // Resolve or provision merchant record strictly for this user
     let merchant = await db.getMerchantByEmail(email);
     if (!merchant && data.user) {
       merchant = await db.createMerchant({
@@ -60,7 +64,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       success: true,
       user: data.user,
-      merchant,
+      merchant: merchant ? sanitizeMerchantForClient(merchant, false) : null,
     });
   } catch (err: any) {
     return NextResponse.json(

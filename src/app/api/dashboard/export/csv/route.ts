@@ -1,9 +1,15 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
+import { getAuthenticatedMerchant, unauthorizedResponse } from "@/lib/auth";
 
 export async function GET() {
   try {
-    const events = await db.listRecoveryEvents();
+    const auth = await getAuthenticatedMerchant();
+    if (!auth.authenticated || !auth.merchant) {
+      return unauthorizedResponse();
+    }
+
+    const events = await db.listRecoveryEvents({ merchant_id: auth.merchant.id });
 
     const headers = [
       "Event ID",
@@ -22,9 +28,14 @@ export async function GET() {
       "Created At",
     ];
 
+    // Escape CSV quotes AND prevent Excel/Sheets formula injection (=, +, -, @)
     const escapeCsv = (val: any) => {
       if (val === null || val === undefined) return '""';
-      const str = String(val).replace(/"/g, '""');
+      let str = String(val);
+      if (/^[=+\-@\t\r]/.test(str)) {
+        str = `'${str}`;
+      }
+      str = str.replace(/"/g, '""');
       return `"${str}"`;
     };
 
@@ -53,6 +64,7 @@ export async function GET() {
       headers: {
         "Content-Type": "text/csv; charset=utf-8",
         "Content-Disposition": `attachment; filename="dunnify-recovery-report-${dateStr}.csv"`,
+        "Cache-Control": "no-store",
       },
     });
   } catch (err: any) {

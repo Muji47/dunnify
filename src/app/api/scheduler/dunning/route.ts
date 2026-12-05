@@ -3,21 +3,32 @@ import { processDueScheduledMessages } from "@/lib/scheduler";
 import { db, DunningStage } from "@/lib/db";
 import { sendWhatsAppDunningMessage } from "@/lib/whatsapp";
 import { qstashReceiver } from "@/lib/qstash";
+import { getAuthenticatedMerchant, unauthorizedResponse } from "@/lib/auth";
+
+function hasValidCronSecret(req: NextRequest): boolean {
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret) return false;
+  const authHeader = req.headers.get("authorization");
+  return authHeader === `Bearer ${cronSecret}`;
+}
 
 export async function POST(req: NextRequest) {
   try {
-    // 1. Signature Verification for Upstash QStash (if configured)
-    const signature = req.headers.get("upstash-signature");
     const rawBodyText = await req.text();
+    const signature = req.headers.get("upstash-signature");
 
+    let isAuthorizedService = false;
+    let scopedMerchantId: string | undefined = undefined;
+
+    // 1. Check Upstash QStash signature
     if (signature && qstashReceiver) {
       try {
-        const url = req.url;
         await qstashReceiver.verify({
           signature,
           body: rawBodyText,
-          url,
+          url: req.url,
         });
+        isAuthorizedService = true;
         console.log("[QStash Inbound] Verified signature successfully.");
       } catch (err: any) {
         console.error("[QStash Signature Error] Invalid signature:", err.message);
@@ -25,11 +36,18 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 2. Cron Secret Check (for Vercel Cron jobs)
-    const authHeader = req.headers.get("authorization");
-    const cronSecret = process.env.CRON_SECRET;
-    if (cronSecret && authHeader && !authHeader.includes(cronSecret) && !signature) {
-      console.warn("[Scheduler Inbound] Unauthorized cron request attempt.");
+    // 2. Check Vercel Cron Bearer secret
+    if (!isAuthorizedService && hasValidCronSecret(req)) {
+      isAuthorizedService = true;
+    }
+
+    // 3. Otherwise require authenticated merchant session (strictly scoped to their tenant!)
+    if (!isAuthorizedService) {
+      const auth = await getAuthenticatedMerchant();
+      if (!auth.authenticated || !auth.merchant) {
+        return unauthorizedResponse("Unauthorized scheduler trigger");
+      }
+      scopedMerchantId = auth.merchant.id;
     }
 
     // Parse payload
@@ -49,13 +67,22 @@ export async function POST(req: NextRequest) {
       advanceHours?: number;
     };
 
-    // Mode A: Time-Machine Simulation (Advances scheduled messages by X hours for instant testing)
+    // Mode A: Time-Machine Simulation (scoped strictly to the caller's merchant if user-triggered)
     if (advanceHours && advanceHours > 0) {
       const allMessages = await db.listAllMessages();
+      const allowedEventIds = scopedMerchantId
+        ? new Set(
+            (await db.listRecoveryEvents({ merchant_id: scopedMerchantId })).map((e) => e.id)
+          )
+        : null;
+
       const cutoffTime = new Date(Date.now() + advanceHours * 3600 * 1000);
       let acceleratedCount = 0;
 
       for (const msg of allMessages) {
+        if (allowedEventIds && !allowedEventIds.has(msg.recovery_event_id)) {
+          continue;
+        }
         if (msg.status === "scheduled" && new Date(msg.scheduled_for) <= cutoffTime) {
           await db.updateDunningMessage(msg.id, {
             scheduled_for: new Date(Date.now() - 1000).toISOString(),
@@ -64,7 +91,7 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      const processResult = await processDueScheduledMessages();
+      const processResult = await processDueScheduledMessages(scopedMerchantId);
       return NextResponse.json({
         status: "time_machine_advanced",
         advanceHours,
@@ -80,15 +107,17 @@ export async function POST(req: NextRequest) {
       if (!event) {
         return NextResponse.json({ error: "Recovery event not found" }, { status: 404 });
       }
+      if (scopedMerchantId && event.merchant_id && event.merchant_id !== scopedMerchantId) {
+        return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+      }
 
-      // Circuit Breaker check: don't dispatch if already recovered
-      if (event.status === "RECOVERED") {
+      if (event.status === "RECOVERED" || event.whatsapp_opted_out) {
         if (dunningMessageId) {
           await db.updateDunningMessage(dunningMessageId, { status: "cancelled" });
         }
         return NextResponse.json({
           status: "circuit_breaker_active",
-          message: "Event already recovered. Message cancelled via Circuit Breaker.",
+          message: "Event already recovered or opted out. Message cancelled.",
         });
       }
 
@@ -141,8 +170,8 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Mode C: General Sweeper (Processes all due scheduled messages)
-    const result = await processDueScheduledMessages();
+    // Mode C: General Sweeper (scoped to merchant if user-triggered, global if Vercel Cron)
+    const result = await processDueScheduledMessages(scopedMerchantId);
     return NextResponse.json({
       status: "batch_processed",
       processedCount: result.processedCount,
@@ -154,12 +183,30 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
+  // Require either Vercel Cron Authorization header OR authenticated merchant session
+  const isCron = hasValidCronSecret(req);
+  let scopedMerchantId: string | undefined = undefined;
+
+  if (!isCron) {
+    const auth = await getAuthenticatedMerchant();
+    if (!auth.authenticated || !auth.merchant) {
+      return unauthorizedResponse("Unauthorized cron/scheduler access");
+    }
+    scopedMerchantId = auth.merchant.id;
+  }
+
   const { searchParams } = new URL(req.url);
   const action = searchParams.get("action");
 
   if (action === "status") {
     const allMessages = await db.listAllMessages();
-    const scheduled = allMessages.filter((m) => m.status === "scheduled");
+    let scheduled = allMessages.filter((m) => m.status === "scheduled");
+    if (scopedMerchantId) {
+      const allowedEventIds = new Set(
+        (await db.listRecoveryEvents({ merchant_id: scopedMerchantId })).map((e) => e.id)
+      );
+      scheduled = scheduled.filter((m) => allowedEventIds.has(m.recovery_event_id));
+    }
     return NextResponse.json({
       status: "ok",
       scheduledMessagesCount: scheduled.length,
@@ -167,15 +214,8 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  // Cron authorization check (if CRON_SECRET configured)
-  const authHeader = req.headers.get("authorization");
-  const cronSecret = process.env.CRON_SECRET;
-  if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
-    console.warn("[Scheduler GET Cron] Unauthorized cron request attempt.");
-  }
-
   try {
-    const result = await processDueScheduledMessages();
+    const result = await processDueScheduledMessages(scopedMerchantId);
     return NextResponse.json({
       status: "batch_processed_via_cron",
       processedCount: result.processedCount,

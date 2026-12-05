@@ -1,8 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { initiateDunningSequence } from "@/lib/scheduler";
+import { getAuthenticatedMerchant, unauthorizedResponse } from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await getAuthenticatedMerchant();
+    if (!auth.authenticated || !auth.merchant) {
+      return unauthorizedResponse();
+    }
+
     const body = await req.json();
     const {
       customerName,
@@ -18,6 +24,7 @@ export async function POST(req: NextRequest) {
     const customerId = `cus_test_${randomSuffix}`;
 
     const sequenceResult = await initiateDunningSequence({
+      merchantId: auth.merchant.id,
       stripeInvoiceId: invoiceId,
       stripeCustomerId: customerId,
       customerName: customerName || "Alex Sterling",
