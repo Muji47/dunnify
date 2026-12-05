@@ -227,19 +227,21 @@ export async function initiateDunningSequence(
     action_url: actionUrl,
   });
 
-  // Schedule delayed serverless jobs in Upstash QStash queue (if configured)
-  scheduleDunningMessageWithQStash({
-    eventId: recoveryEvent.id,
-    stage: 2,
-    scheduledFor: stage2Delivery.scheduledTime,
-    dunningMessageId: msg2.id,
-  });
-  scheduleDunningMessageWithQStash({
-    eventId: recoveryEvent.id,
-    stage: 3,
-    scheduledFor: stage3Delivery.scheduledTime,
-    dunningMessageId: msg3.id,
-  });
+  // Schedule delayed serverless jobs in Upstash QStash queue (awaited so Vercel serverless never drops them)
+  await Promise.all([
+    scheduleDunningMessageWithQStash({
+      eventId: recoveryEvent.id,
+      stage: 2,
+      scheduledFor: stage2Delivery.scheduledTime,
+      dunningMessageId: msg2.id,
+    }),
+    scheduleDunningMessageWithQStash({
+      eventId: recoveryEvent.id,
+      stage: 3,
+      scheduledFor: stage3Delivery.scheduledTime,
+      dunningMessageId: msg3.id,
+    }),
+  ]);
 
   // Fire real-time alert into Slack
   notifySlackPaymentFailed({

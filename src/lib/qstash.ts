@@ -30,7 +30,9 @@ export async function scheduleDunningMessageWithQStash(params: {
     return { queued: false, reason: "no_token" };
   }
 
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.com";
+  const appUrl = (
+    process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app"
+  ).replace(/\/$/, "");
   const destinationUrl = `${appUrl}/api/scheduler/dunning`;
   const delaySeconds = Math.max(
     0,
