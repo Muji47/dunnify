@@ -22,7 +22,9 @@ function LoginForm() {
   const rawRedirect = searchParams.get("redirect") || "/dashboard";
   // Prevent open redirect attacks: only allow relative internal paths
   const redirectPath =
-    rawRedirect.startsWith("/") && !rawRedirect.startsWith("//")
+    rawRedirect.startsWith("/") &&
+    !rawRedirect.startsWith("//") &&
+    !rawRedirect.startsWith("/\\")
       ? rawRedirect
       : "/dashboard";
 

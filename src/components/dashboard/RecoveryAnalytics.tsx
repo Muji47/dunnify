@@ -172,10 +172,10 @@ export function RecoveryAnalytics({ events, kpis }: RecoveryAnalyticsProps) {
     };
   }, [events]);
 
-  const emailIndustryBenchmark = 22;
+  const emailIndustryBenchmark = 18;
   const liveRate = Number(kpis.recoveryRate || 0);
   const liftMultiplier =
-    liveRate > 0 ? (liveRate / emailIndustryBenchmark).toFixed(1) : "3.8";
+    liveRate > 0 ? (liveRate / emailIndustryBenchmark).toFixed(1) : "0.0";
 
   const activeBucket =
     dayBuckets.find((b) => b.key === hoveredDay) ||

@@ -148,7 +148,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Forbidden" }, { status: 403 });
       }
 
-      // Cross-tenant IDOR protection: verify dunningMessageId actually belongs to this event!
+      // Cross-tenant IDOR & duplicate-delivery protection: verify ownership AND scheduled state
       let verifiedMessageId: string | undefined = undefined;
       if (dunningMessageId) {
         const msg = await db.getDunningMessageById(dunningMessageId);
@@ -157,6 +157,13 @@ export async function POST(req: NextRequest) {
             { error: "dunningMessageId does not belong to the specified recovery event." },
             { status: 403 }
           );
+        }
+        if (msg.status !== "scheduled") {
+          return NextResponse.json({
+            status: "already_processed",
+            currentStatus: msg.status,
+            message: "Message was already delivered, failed, or cancelled.",
+          });
         }
         verifiedMessageId = msg.id;
       }

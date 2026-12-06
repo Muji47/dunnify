@@ -85,8 +85,8 @@ export default function Home() {
       const data = await res.json();
       if (data.success) {
         setSimulationActive(true);
-        if (data.payload?.invoiceId) {
-          setSimulatedPayToken(data.payload.invoiceId);
+        if (data.payload?.pay_token || data.payload?.invoiceId) {
+          setSimulatedPayToken(data.payload.pay_token || data.payload.invoiceId);
         }
       }
     } catch (err) {

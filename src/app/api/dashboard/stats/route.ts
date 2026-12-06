@@ -7,6 +7,19 @@ import {
 } from "@/lib/auth";
 import { evaluateMerchantBilling } from "@/lib/polar";
 
+function maskDemoEmail(email?: string | null): string {
+  if (!email || !email.includes("@")) return "demo•••@example.com";
+  const [local, domain] = email.split("@");
+  return `${local.slice(0, Math.min(2, local.length))}•••@${domain}`;
+}
+
+function maskDemoPhone(phone?: string | null): string | undefined {
+  if (!phone) return undefined;
+  const digits = phone.replace(/[^0-9]/g, "");
+  if (digits.length < 4) return "••••••";
+  return `+•• ••• ••• ${digits.slice(-4)}`;
+}
+
 export async function GET() {
   try {
     const auth = await getAuthenticatedMerchant();
@@ -15,14 +28,29 @@ export async function GET() {
     }
 
     const merchantId = auth.merchant.id;
-    const kpis = await db.getDashboardKPIs(merchantId);
-    const events = await db.listRecoveryEvents({ merchant_id: merchantId });
-    const eventIds = new Set(events.map((e) => e.id));
-    const allMessages = await db.listAllMessages();
-    const merchantScheduledCount = allMessages.filter(
-      (m) => m.status === "scheduled" && eventIds.has(m.recovery_event_id)
+    const [kpis, rawEvents, monthlyRecovered] = await Promise.all([
+      db.getDashboardKPIs(merchantId),
+      db.listRecoveryEvents({ merchant_id: merchantId }),
+      db.getMonthlyRecoveredVolume(merchantId),
+    ]);
+
+    const eventIds = new Set(rawEvents.map((e) => e.id));
+    const farFuture = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
+    const dueScheduled = await db.listDueScheduledMessages(farFuture);
+    const merchantScheduledCount = dueScheduled.filter((m) =>
+      eventIds.has(m.recovery_event_id)
     ).length;
-    const billing = evaluateMerchantBilling(auth.merchant);
+
+    const billing = evaluateMerchantBilling(auth.merchant, monthlyRecovered);
+
+    // Mask contact PII when viewing the public Founder Demo workspace
+    const events = auth.isDemo
+      ? rawEvents.map((ev) => ({
+          ...ev,
+          customer_email: maskDemoEmail(ev.customer_email),
+          customer_phone: maskDemoPhone(ev.customer_phone),
+        }))
+      : rawEvents;
 
     return NextResponse.json({
       kpis,
