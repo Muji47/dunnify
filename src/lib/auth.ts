@@ -134,3 +134,39 @@ export function demoReadOnlyResponse(
 ) {
   return NextResponse.json({ error: message, isDemoRestricted: true }, { status: 403 });
 }
+
+export const QUIET_HOURS_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
+export const META_PHONE_ID_REGEX = /^\d{6,20}$/;
+
+/**
+ * Strict SSRF validator for Slack / Discord incoming webhook URLs.
+ * Enforces HTTPS, no embedded credentials, no custom ports, exact host, and exact webhook path prefix.
+ */
+export function validateAlertWebhookUrl(rawUrl: string): { valid: boolean; error?: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { valid: false, error: "Invalid webhook URL format." };
+  }
+
+  if (parsed.protocol !== "https:") {
+    return { valid: false, error: "Webhook URL must use HTTPS." };
+  }
+  if (parsed.username || parsed.password || parsed.port) {
+    return { valid: false, error: "Webhook URL must not include credentials or custom ports." };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (host === "hooks.slack.com" && parsed.pathname.startsWith("/services/")) {
+    return { valid: true };
+  }
+  if ((host === "discord.com" || host === "discordapp.com") && parsed.pathname.startsWith("/api/webhooks/")) {
+    return { valid: true };
+  }
+
+  return {
+    valid: false,
+    error: "Only official Slack (https://hooks.slack.com/services/...) or Discord (https://discord.com/api/webhooks/...) URLs are allowed.",
+  };
+}

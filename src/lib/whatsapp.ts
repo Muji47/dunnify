@@ -27,9 +27,30 @@ export interface WhatsAppMessageResult {
   scheduledDispatchTime?: string;
 }
 
+function parseHHMM(timeStr: string, fallbackH: number, fallbackM: number): { h: number; m: number } {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec((timeStr || "").trim());
+  if (!match) return { h: fallbackH, m: fallbackM };
+  return { h: Number(match[1]), m: Number(match[2]) };
+}
+
+function formatCurrencySafe(amount: number, currency?: string): string {
+  const safeAmount = Number.isFinite(amount) ? amount : 0;
+  const safeCurrency = /^[A-Z]{3}$/.test((currency || "USD").toUpperCase())
+    ? (currency || "USD").toUpperCase()
+    : "USD";
+  try {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: safeCurrency,
+    }).format(safeAmount);
+  } catch {
+    return `$${safeAmount.toFixed(2)}`;
+  }
+}
+
 /**
- * Checks if the current or target time falls within quiet hours (default: 10:00 PM - 8:00 AM).
- * If in quiet hours, returns the next allowed 8:30 AM delivery timestamp.
+ * Checks if the current or target time falls within quiet hours (default: 22:00 - 08:00 UTC).
+ * Safely handles malformed strings and both overnight (22:00-08:00) and daytime (12:00-15:00) windows.
  */
 export function calculateDeliveryTime(
   quietHoursEnabled: boolean = true,
@@ -37,35 +58,37 @@ export function calculateDeliveryTime(
   endHourStr: string = "08:00",
   baseDate: Date = new Date()
 ): { isQuietHours: boolean; scheduledTime: Date } {
+  const safeBase = Number.isFinite(baseDate.getTime()) ? baseDate : new Date();
   if (!quietHoursEnabled) {
-    return { isQuietHours: false, scheduledTime: baseDate };
+    return { isQuietHours: false, scheduledTime: safeBase };
   }
 
-  const currentHour = baseDate.getHours();
-  const currentMinute = baseDate.getMinutes();
-  const currentDecimalTime = currentHour + currentMinute / 60;
+  const currentMinutes = safeBase.getUTCHours() * 60 + safeBase.getUTCMinutes();
+  const start = parseHHMM(startHourStr, 22, 0);
+  const end = parseHHMM(endHourStr, 8, 0);
+  const startMinutes = start.h * 60 + start.m;
+  const endMinutes = end.h * 60 + end.m;
 
-  const [startH] = startHourStr.split(":").map(Number);
-  const [endH] = endHourStr.split(":").map(Number);
+  if (startMinutes === endMinutes) {
+    return { isQuietHours: false, scheduledTime: safeBase };
+  }
 
-  // Quiet hours cross midnight: e.g. 22:00 to 08:00
-  const inQuietHours =
-    startH > endH
-      ? currentDecimalTime >= startH || currentDecimalTime < endH
-      : currentDecimalTime >= startH && currentDecimalTime < endH;
+  const crossesMidnight = startMinutes > endMinutes;
+  const inQuietHours = crossesMidnight
+    ? currentMinutes >= startMinutes || currentMinutes < endMinutes
+    : currentMinutes >= startMinutes && currentMinutes < endMinutes;
 
   if (inQuietHours) {
-    const scheduled = new Date(baseDate);
-    // If before endH (e.g. 3 AM), deliver today at 8:30 AM
-    // If after startH (e.g. 11 PM), deliver tomorrow at 8:30 AM
-    if (currentDecimalTime >= startH) {
-      scheduled.setDate(scheduled.getDate() + 1);
+    const scheduled = new Date(safeBase);
+    // Only advance to tomorrow when quiet hours cross midnight and we are past startMinutes (e.g. 23:00)
+    if (crossesMidnight && currentMinutes >= startMinutes) {
+      scheduled.setUTCDate(scheduled.getUTCDate() + 1);
     }
-    scheduled.setHours(endH, 30, 0, 0); // 8:30 AM
+    scheduled.setUTCHours(end.h, end.m, 0, 0);
     return { isQuietHours: true, scheduledTime: scheduled };
   }
 
-  return { isQuietHours: false, scheduledTime: baseDate };
+  return { isQuietHours: false, scheduledTime: safeBase };
 }
 
 /**
@@ -100,31 +123,38 @@ export function getDunningMessageCopy(
 export async function sendWhatsAppDunningMessage(
   options: SendWhatsAppOptions
 ): Promise<WhatsAppMessageResult> {
-  // Resolve credentials: explicit option -> merchant DB settings -> environment variables
-  let token = options.metaToken;
-  let phoneNumberId = options.metaPhoneNumberId;
+  // Resolve credentials as an all-or-nothing pair (never mix tenant phone_number_id with platform token)
+  let token = options.metaToken?.trim();
+  let phoneNumberId = options.metaPhoneNumberId?.trim();
 
-  if (!token || !phoneNumberId) {
+  if ((!token || !phoneNumberId) && options.merchantId) {
     try {
-      const merchant = await db.getMerchant(options.merchantId);
-      token = token || merchant?.meta_whatsapp_token;
-      phoneNumberId = phoneNumberId || merchant?.meta_whatsapp_phone_number_id;
+      const merchant = await db.getMerchantByIdOrNull(options.merchantId);
+      if (merchant?.meta_whatsapp_token && merchant?.meta_whatsapp_phone_number_id) {
+        token = merchant.meta_whatsapp_token.trim();
+        phoneNumberId = merchant.meta_whatsapp_phone_number_id.trim();
+      }
     } catch {
-      // ignore DB lookup error, fall back to env vars
+      // ignore DB lookup error, fall back to platform env vars
     }
   }
 
-  token = token || process.env.META_WHATSAPP_TOKEN;
-  phoneNumberId =
-    phoneNumberId ||
-    process.env.META_PHONE_NUMBER_ID ||
-    process.env.META_WHATSAPP_PHONE_NUMBER_ID;
+  if (!token || !phoneNumberId) {
+    token = process.env.META_WHATSAPP_TOKEN?.trim();
+    phoneNumberId = (
+      process.env.META_PHONE_NUMBER_ID ||
+      process.env.META_WHATSAPP_PHONE_NUMBER_ID ||
+      ""
+    ).trim();
+  }
+
+  // Strict digits-only validation prevents Graph API path injection
+  if (phoneNumberId && !/^\d{6,20}$/.test(phoneNumberId)) {
+    phoneNumberId = undefined;
+  }
 
   const targetPhone = options.recipientPhone || "+1 (555) 019-2834";
-  const formattedAmount = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: options.currency,
-  }).format(options.amount);
+  const formattedAmount = formatCurrencySafe(options.amount, options.currency);
 
   const planName = options.planName || "Subscription";
   const messageBody =
@@ -297,11 +327,12 @@ export async function sendWhatsAppDunningMessage(
 
 // Backward-compatible helper for initial endpoint
 export async function sendWhatsAppDunningAlert(payload: any): Promise<WhatsAppMessageResult> {
-  const actionUrl = payload.hostedInvoiceUrl || `https://dunnify.com/pay/${payload.pay_token || payload.invoiceId}`;
+  const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app").replace(/\/$/, "");
+  const actionUrl = payload.hostedInvoiceUrl || `${appUrl}/pay/${payload.pay_token || payload.invoiceId}`;
   return sendWhatsAppDunningMessage({
     recipientPhone: payload.customerPhone || "+1 (555) 019-2834",
     customerName: payload.customerName || "Customer",
-    amount: payload.amount || 149,
+    amount: Number.isFinite(Number(payload.amount)) ? Number(payload.amount) : 149,
     currency: payload.currency || "USD",
     planName: payload.planName || "Monthly Subscription",
     actionUrl,

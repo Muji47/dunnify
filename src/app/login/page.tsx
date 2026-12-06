@@ -4,6 +4,7 @@ import { useState, Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Logo } from "@/components/brand/Logo";
+import { getSupabaseBrowserClient } from "@/lib/supabase-client";
 import {
   Lock,
   Mail,
@@ -18,13 +19,49 @@ import {
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const redirectPath = searchParams.get("redirect") || "/dashboard";
+  const rawRedirect = searchParams.get("redirect") || "/dashboard";
+  // Prevent open redirect attacks: only allow relative internal paths
+  const redirectPath =
+    rawRedirect.startsWith("/") && !rawRedirect.startsWith("//")
+      ? rawRedirect
+      : "/dashboard";
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [demoLoading, setDemoLoading] = useState(false);
   const [error, setError] = useState("");
+  const [resetMessage, setResetMessage] = useState("");
+  const [resettingPassword, setResettingPassword] = useState(false);
+
+  const handleForgotPassword = async () => {
+    setError("");
+    setResetMessage("");
+    if (!email.trim() || !email.includes("@")) {
+      setError("Enter your work email above first, then click Forgot password.");
+      return;
+    }
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
+      setError("Password reset is unavailable right now. Please contact support.");
+      return;
+    }
+    setResettingPassword(true);
+    try {
+      const { error: resetErr } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+        redirectTo: `${window.location.origin}/login`,
+      });
+      if (resetErr) {
+        setError(resetErr.message);
+      } else {
+        setResetMessage(`Password reset link sent to ${email.trim()}. Check your inbox.`);
+      }
+    } catch {
+      setError("Unable to send reset link. Please try again.");
+    } finally {
+      setResettingPassword(false);
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -144,11 +181,17 @@ function LoginForm() {
             </div>
           </div>
 
-          {/* Error Message Alert */}
+          {/* Error / Reset Message Alerts */}
           {error && (
             <div className="mb-5 p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center gap-2.5">
               <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
               <span>{error}</span>
+            </div>
+          )}
+          {resetMessage && (
+            <div className="mb-5 p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs flex items-center gap-2.5">
+              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>{resetMessage}</span>
             </div>
           )}
 
@@ -174,12 +217,14 @@ function LoginForm() {
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <label className="text-slate-300 font-semibold">Password</label>
-                <a
-                  href="#"
-                  className="text-[11px] text-slate-400 hover:text-emerald-400 transition"
+                <button
+                  type="button"
+                  onClick={handleForgotPassword}
+                  disabled={resettingPassword}
+                  className="text-[11px] text-slate-400 hover:text-emerald-400 transition cursor-pointer disabled:opacity-50"
                 >
-                  Forgot password?
-                </a>
+                  {resettingPassword ? "Sending reset link..." : "Forgot password?"}
+                </button>
               </div>
               <div className="relative">
                 <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />

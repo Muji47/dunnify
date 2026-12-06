@@ -1,12 +1,14 @@
 import { Client } from "pg";
 
-const connectionString =
-  process.env.POSTGRES_URL_NON_POOLING ||
-  "postgres://postgres.ytleanepebzqmunjpwnt:U8yE5NSF4NmiWqX4@aws-1-us-east-1.pooler.supabase.com:5432/postgres?sslmode=require";
+const connectionString = process.env.POSTGRES_URL_NON_POOLING || process.env.POSTGRES_URL;
+if (!connectionString) {
+  throw new Error("Missing POSTGRES_URL_NON_POOLING or POSTGRES_URL environment variable.");
+}
+const verifiedConnectionString: string = connectionString;
 
 async function migrate() {
-  console.log("Connecting to Supabase PostgreSQL at aws-1-us-east-1.pooler.supabase.com:5432...");
-  const rawUrl = connectionString.split("?")[0];
+  console.log("Connecting to Supabase PostgreSQL...");
+  const rawUrl = verifiedConnectionString.split("?")[0];
   const client = new Client({
     connectionString: rawUrl,
     ssl: { rejectUnauthorized: false },

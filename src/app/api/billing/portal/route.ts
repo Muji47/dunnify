@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { getAuthenticatedMerchant, unauthorizedResponse } from "@/lib/auth";
+import {
+  getAuthenticatedMerchant,
+  unauthorizedResponse,
+  demoReadOnlyResponse,
+} from "@/lib/auth";
 import { createPolarCustomerPortalSession } from "@/lib/polar";
 
 export async function POST() {
@@ -7,6 +11,12 @@ export async function POST() {
     const auth = await getAuthenticatedMerchant();
     if (!auth.authenticated || !auth.merchant) {
       return unauthorizedResponse();
+    }
+
+    if (auth.isDemo) {
+      return demoReadOnlyResponse(
+        "Billing portal is disabled in Demo mode. Sign up for a free account to manage subscriptions."
+      );
     }
 
     if (!auth.merchant.polar_customer_id) {
@@ -25,8 +35,9 @@ export async function POST() {
 
     return NextResponse.json({ success: true, portalUrl });
   } catch (err: any) {
+    console.error("[Polar Portal Error]", err);
     return NextResponse.json(
-      { error: err.message || "Unable to open billing portal" },
+      { error: "Unable to open billing portal right now. Please try again shortly." },
       { status: 500 }
     );
   }

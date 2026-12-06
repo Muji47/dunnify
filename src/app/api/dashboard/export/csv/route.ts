@@ -1,12 +1,22 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { getAuthenticatedMerchant, unauthorizedResponse } from "@/lib/auth";
+import {
+  getAuthenticatedMerchant,
+  unauthorizedResponse,
+  demoReadOnlyResponse,
+} from "@/lib/auth";
 
 export async function GET() {
   try {
     const auth = await getAuthenticatedMerchant();
     if (!auth.authenticated || !auth.merchant) {
       return unauthorizedResponse();
+    }
+
+    if (auth.isDemo) {
+      return demoReadOnlyResponse(
+        "CSV export is disabled in public Demo mode. Sign up for a free account to export your own recovery logs."
+      );
     }
 
     const events = await db.listRecoveryEvents({ merchant_id: auth.merchant.id });
@@ -28,11 +38,11 @@ export async function GET() {
       "Created At",
     ];
 
-    // Escape CSV quotes AND prevent Excel/Sheets formula injection (=, +, -, @)
+    // Escape CSV quotes AND prevent Excel/Sheets formula injection (even with leading spaces/newlines)
     const escapeCsv = (val: any) => {
       if (val === null || val === undefined) return '""';
       let str = String(val);
-      if (/^[=+\-@\t\r]/.test(str)) {
+      if (/^[=+\-@\t\r\n]/.test(str) || /^[=+\-@]/.test(str.trimStart())) {
         str = `'${str}`;
       }
       str = str.replace(/"/g, '""');

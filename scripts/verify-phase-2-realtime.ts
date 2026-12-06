@@ -1,8 +1,11 @@
 import { createClient } from "@supabase/supabase-js";
 
 const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "https://ytleanepebzqmunjpwnt.supabase.co";
-const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inl0bGVhbmVwZWJ6cW11bmpwd250Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU0NDg2MzksImV4cCI6MjExMTAyNDYzOX0.9_ZESBbzs50_0mAa5P9Akuz76HLUiEXJc5PRGmmC2J0";
+const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+if (!supabaseUrl || !anonKey) {
+  throw new Error("Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY.");
+}
 
 console.log("==================================================================");
 console.log("   PHASE 2 VERIFICATION: SUPABASE REALTIME WEBSOCKET STREAMING    ");

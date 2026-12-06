@@ -19,21 +19,27 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Invalid Polar webhook signature" }, { status: 401 });
     }
 
-    const event = JSON.parse(rawBody);
-    const eventType: string = event.type || "";
-    const data = event.data || {};
+    let event: any;
+    try {
+      event = JSON.parse(rawBody);
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
+    }
+
+    const eventType: string = event?.type || "";
+    const data = event?.data || {};
 
     console.log(`[Polar Webhook] Verified event: ${eventType}`);
 
-    // Resolve target merchant via metadata.merchant_id OR customer email
+    // Strict merchant lookup: NEVER fall back to Founder Merchant on unknown metadata.merchant_id
     const metadataMerchantId = data.metadata?.merchant_id;
     const customerEmail = data.customer?.email || data.customer_email || data.user?.email;
 
     let merchant = metadataMerchantId
-      ? await db.getMerchant(metadataMerchantId)
+      ? await db.getMerchantByIdOrNull(metadataMerchantId)
       : null;
 
-    if ((!merchant || merchant.id !== metadataMerchantId) && customerEmail) {
+    if (!merchant && customerEmail) {
       merchant = await db.getMerchantByEmail(customerEmail);
     }
 
@@ -44,11 +50,8 @@ export async function POST(req: NextRequest) {
 
     const plans = getPlanConfig();
     const productId = data.product_id || data.product?.id;
-    const metadataTier = data.metadata?.plan_tier;
-    const planTier: PlanTier =
-      metadataTier === "starter" || metadataTier === "growth" || metadataTier === "scale"
-        ? metadataTier
-        : resolvePlanTierByProductId(productId);
+    // Always derive plan tier from the verified Polar product_id (never trust caller-supplied metadata)
+    const planTier: PlanTier = resolvePlanTierByProductId(productId);
     const planDef = plans[planTier];
 
     const polarCustomerId = data.customer_id || data.customer?.id || merchant.polar_customer_id;
@@ -102,6 +105,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ received: true, eventType, merchantId: merchant.id });
   } catch (err: any) {
     console.error("[Polar Webhook Error]", err);
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json({ error: "Internal Server Error" }, { status: 500 });
   }
 }

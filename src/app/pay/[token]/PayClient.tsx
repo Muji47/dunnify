@@ -20,16 +20,18 @@ interface PayClientProps {
 
 export default function PayClient({ token }: PayClientProps) {
   const [loading, setLoading] = useState(true);
+  const [notFound, setNotFound] = useState(false);
   const [eventData, setEventData] = useState<any>(null);
   const [merchantData, setMerchantData] = useState<any>(null);
   const [processing, setProcessing] = useState(false);
   const [paymentSuccess, setPaymentSuccess] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string>("");
   const [selectedMethod, setSelectedMethod] = useState<"apple_pay" | "google_pay" | "card">("apple_pay");
 
   useEffect(() => {
     async function loadInvoice() {
       try {
-        const res = await fetch(`/api/pay/${token}`);
+        const res = await fetch(`/api/pay/${encodeURIComponent(token)}`);
         if (res.ok) {
           const data = await res.json();
           setEventData(data.event);
@@ -37,9 +39,12 @@ export default function PayClient({ token }: PayClientProps) {
           if (data.event?.status === "RECOVERED") {
             setPaymentSuccess(true);
           }
+        } else {
+          setNotFound(true);
         }
       } catch (err) {
         console.error("Failed to load invoice:", err);
+        setNotFound(true);
       } finally {
         setLoading(false);
       }
@@ -54,6 +59,7 @@ export default function PayClient({ token }: PayClientProps) {
 
   const handle1ClickPay = async () => {
     setProcessing(true);
+    setErrorMessage("");
 
     // Real Stripe Hosted Invoice -> redirect directly to Stripe Checkout for live payment capture
     if (isLiveStripeInvoice && eventData?.hosted_invoice_url) {
@@ -62,15 +68,20 @@ export default function PayClient({ token }: PayClientProps) {
     }
 
     try {
-      const res = await fetch(`/api/pay/${token}`, {
+      const res = await fetch(`/api/pay/${encodeURIComponent(token)}`, {
         method: "POST",
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
         setPaymentSuccess(true);
+      } else {
+        setErrorMessage(
+          data.error || "Unable to complete payment for this invoice. Please check your Stripe checkout link."
+        );
       }
     } catch (err) {
       console.error("Payment failed:", err);
+      setErrorMessage("Network error processing payment. Please try again.");
     } finally {
       setProcessing(false);
     }
@@ -87,8 +98,41 @@ export default function PayClient({ token }: PayClientProps) {
     );
   }
 
-  const amount = eventData?.amount || 249;
-  const currency = eventData?.currency || "USD";
+  if (notFound || !eventData) {
+    return (
+      <div className="min-h-screen bg-[#080F1C] text-slate-50 flex flex-col justify-between">
+        <header className="border-b border-white/[0.08] bg-[#080F1C]/80 backdrop-blur-md px-6 py-4">
+          <div className="max-w-4xl mx-auto flex items-center justify-between">
+            <Logo size="sm" />
+          </div>
+        </header>
+        <main className="flex-1 flex items-center justify-center p-6">
+          <div className="w-full max-w-md bg-[#111C2E] border border-white/[0.08] rounded-3xl p-8 text-center shadow-2xl">
+            <div className="w-14 h-14 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center mx-auto mb-5">
+              <AlertCircle className="w-7 h-7" />
+            </div>
+            <h1 className="text-2xl font-black text-slate-50 mb-2">Invoice Not Found</h1>
+            <p className="text-sm text-slate-400 mb-6 leading-relaxed">
+              This payment recovery link is invalid, expired, or has already been archived. Please check your latest invoice message or contact support.
+            </p>
+            <a
+              href="/"
+              className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-white/10 hover:bg-white/15 text-white font-semibold text-sm transition"
+            >
+              Return to Dunnify Home
+              <ArrowRight className="w-4 h-4" />
+            </a>
+          </div>
+        </main>
+        <footer className="border-t border-white/[0.08] py-4 text-center text-xs text-slate-500">
+          Secured by Dunnify Payment Recovery &amp; Stripe Payments.
+        </footer>
+      </div>
+    );
+  }
+
+  const amount = Number(eventData.amount) || 0;
+  const currency = eventData.currency || "USD";
   const formattedAmount = new Intl.NumberFormat("en-US", {
     style: "currency",
     currency,
@@ -149,17 +193,26 @@ export default function PayClient({ token }: PayClientProps) {
               <div className="bg-[#080F1C]/70 border border-white/[0.06] rounded-2xl p-4 mb-6 space-y-2 text-xs">
                 <div className="flex justify-between py-1">
                   <span className="text-slate-400">Subscriber Name:</span>
-                  <span className="font-semibold text-slate-200">{eventData?.customer_name || "Valued Subscriber"}</span>
+                  <span className="font-semibold text-slate-200">{eventData.customer_name || "Subscriber"}</span>
                 </div>
-                <div className="flex justify-between py-1">
-                  <span className="text-slate-400">Billing Email:</span>
-                  <span className="font-semibold text-slate-200">{eventData?.customer_email || "billing@customer.com"}</span>
-                </div>
+                {eventData.customer_email_masked && (
+                  <div className="flex justify-between py-1">
+                    <span className="text-slate-400">Billing Email:</span>
+                    <span className="font-semibold text-slate-200 font-mono">{eventData.customer_email_masked}</span>
+                  </div>
+                )}
                 <div className="flex justify-between py-1">
                   <span className="text-slate-400">Subscription Plan:</span>
-                  <span className="font-semibold text-emerald-400">{eventData?.plan_name || "Pro Plan"}</span>
+                  <span className="font-semibold text-emerald-400">{eventData.plan_name || "Monthly Subscription"}</span>
                 </div>
               </div>
+
+              {errorMessage && (
+                <div className="mb-5 p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
 
               {/* Payment Method Selector */}
               <div className="space-y-3 mb-6">

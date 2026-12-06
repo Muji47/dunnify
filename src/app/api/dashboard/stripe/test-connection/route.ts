@@ -18,8 +18,10 @@ export async function POST(req: NextRequest) {
     const body = await req.json().catch(() => ({}));
     const merchant = auth.merchant;
 
-    if (auth.isDemo && body.saveKey) {
-      return demoReadOnlyResponse();
+    if (auth.isDemo) {
+      return demoReadOnlyResponse(
+        "Demo mode is read-only. Create a free account to test and connect your live Stripe keys."
+      );
     }
 
     // If user didn't edit the masked field, test their already-stored merchant key

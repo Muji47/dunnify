@@ -47,9 +47,9 @@ export async function updateSession(request: NextRequest) {
 
   // If user is not logged in and visits /dashboard:
   if (!user && isProtectedRoute) {
-    // Check for demo bypass cookie
+    // Check for demo bypass cookie strictly matching "true"
     const demoSession = request.cookies.get("dunnify_demo_session");
-    if (!demoSession) {
+    if (demoSession?.value !== "true") {
       const redirectUrl = request.nextUrl.clone();
       redirectUrl.pathname = "/login";
       redirectUrl.searchParams.set("redirect", pathname);

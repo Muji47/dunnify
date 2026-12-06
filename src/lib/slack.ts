@@ -1,4 +1,20 @@
 import { db } from "./db";
+import { validateAlertWebhookUrl } from "./auth";
+
+function formatCurrencySafe(amount: number, currency?: string): string {
+  const safeAmount = Number.isFinite(amount) ? amount : 0;
+  const safeCurrency = /^[A-Z]{3}$/.test((currency || "USD").toUpperCase())
+    ? (currency || "USD").toUpperCase()
+    : "USD";
+  try {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: safeCurrency,
+    }).format(safeAmount);
+  } catch {
+    return `$${safeAmount.toFixed(2)}`;
+  }
+}
 
 export interface SlackRecoveryPayload {
   amount: number;
@@ -26,16 +42,17 @@ export interface SlackFailedPayload {
 }
 
 async function getSlackWebhookUrl(merchantId?: string): Promise<string | null> {
+  // Multi-tenant isolation: never leak another tenant's events into the founder/global Slack channel.
   if (merchantId) {
-    const merchant = await db.getMerchant(merchantId);
-    if (merchant.slack_webhook_url) return merchant.slack_webhook_url;
+    const merchant = await db.getMerchantByIdOrNull(merchantId);
+    const url = merchant?.slack_webhook_url?.trim();
+    if (!url) return null;
+    return validateAlertWebhookUrl(url).valid ? url : null;
   }
-  const defaultMerchant = await db.getMerchant();
-  return (
-    defaultMerchant.slack_webhook_url ||
-    process.env.SLACK_WEBHOOK_URL ||
-    null
-  );
+
+  const envUrl = process.env.SLACK_WEBHOOK_URL?.trim();
+  if (envUrl && validateAlertWebhookUrl(envUrl).valid) return envUrl;
+  return null;
 }
 
 /**
@@ -47,15 +64,8 @@ export async function notifySlackPaymentRecovered(
   const webhookUrl = await getSlackWebhookUrl(payload.merchantId);
   if (!webhookUrl) return false;
 
-  const formattedAmount = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: payload.currency || "USD",
-  }).format(payload.amount);
-
-  const retainedARR = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: payload.currency || "USD",
-  }).format(payload.amount * 12);
+  const formattedAmount = formatCurrencySafe(payload.amount, payload.currency);
+  const retainedARR = formatCurrencySafe(payload.amount * 12, payload.currency);
 
   const appUrl = process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app";
   const method = payload.paymentMethod === "apple_pay" ? " Apple Pay" : payload.paymentMethod === "google_pay" ? "Google Pay" : "Card Checkout";
@@ -115,6 +125,7 @@ export async function notifySlackPaymentRecovered(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(message),
+      redirect: "error",
     });
     return res.ok;
   } catch (err) {
@@ -132,10 +143,7 @@ export async function notifySlackPaymentFailed(
   const webhookUrl = await getSlackWebhookUrl(payload.merchantId);
   if (!webhookUrl) return false;
 
-  const formattedAmount = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: payload.currency || "USD",
-  }).format(payload.amount);
+  const formattedAmount = formatCurrencySafe(payload.amount, payload.currency);
 
   const appUrl = process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app";
   const payUrl = payload.payToken ? `${appUrl}/pay/${payload.payToken}` : appUrl;
@@ -194,6 +202,7 @@ export async function notifySlackPaymentFailed(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(message),
+      redirect: "error",
     });
     return res.ok;
   } catch (err) {
@@ -213,6 +222,7 @@ export async function sendSlackTestPing(webhookUrl: string): Promise<{ success: 
       body: JSON.stringify({
         text: "⚡ *Dunnify Slack Integration Active!* Your payment recovery channel is connected and ready to receive real-time recovery alerts.",
       }),
+      redirect: "error",
     });
     if (res.ok) {
       return { success: true };

@@ -66,36 +66,50 @@ export function resolvePlanTierByProductId(productId?: string | null): PlanTier 
  * Evaluates whether a merchant currently has active dunning entitlement
  * (active paid subscription OR within their 14-day free trial).
  */
-export function evaluateMerchantBilling(merchant: Merchant): {
+export function evaluateMerchantBilling(
+  merchant: Merchant,
+  monthlyRecoveredVolume?: number
+): {
   canRunAutomation: boolean;
   status: string;
   trialDaysRemaining: number;
   plan: PlanDefinition;
+  limitExceeded?: boolean;
 } {
   const plans = getPlanConfig();
   const plan = plans[merchant.plan_tier || "growth"] || plans.growth;
   const status = merchant.subscription_status || "trialing";
+  const effectiveLimit = merchant.monthly_recovery_limit ?? plan.monthlyRecoveryLimit;
+  const limitExceeded =
+    typeof monthlyRecoveredVolume === "number" &&
+    effectiveLimit > 0 &&
+    monthlyRecoveredVolume >= effectiveLimit;
 
   if (status === "active") {
     return {
-      canRunAutomation: true,
-      status: "active",
+      canRunAutomation: !limitExceeded,
+      status: limitExceeded ? "limit_reached" : "active",
       trialDaysRemaining: 0,
       plan,
+      limitExceeded,
     };
   }
 
   if (status === "trialing") {
-    const trialEnd = merchant.trial_ends_at
-      ? new Date(merchant.trial_ends_at).getTime()
-      : Date.now() + 14 * 24 * 3600 * 1000;
+    const createdMs = merchant.created_at ? new Date(merchant.created_at).getTime() : Date.now();
+    const safeCreatedMs = Number.isFinite(createdMs) ? createdMs : Date.now();
+    const parsedTrialEnd = merchant.trial_ends_at ? new Date(merchant.trial_ends_at).getTime() : NaN;
+    const trialEnd = Number.isFinite(parsedTrialEnd)
+      ? parsedTrialEnd
+      : safeCreatedMs + 14 * 24 * 3600 * 1000;
     const msLeft = trialEnd - Date.now();
     const daysLeft = Math.max(0, Math.ceil(msLeft / (24 * 3600 * 1000)));
     return {
-      canRunAutomation: msLeft > 0,
-      status: msLeft > 0 ? "trialing" : "expired",
+      canRunAutomation: msLeft > 0 && !limitExceeded,
+      status: msLeft <= 0 ? "expired" : limitExceeded ? "limit_reached" : "trialing",
       trialDaysRemaining: daysLeft,
       plan,
+      limitExceeded,
     };
   }
 
@@ -104,6 +118,7 @@ export function evaluateMerchantBilling(merchant: Merchant): {
     status,
     trialDaysRemaining: 0,
     plan,
+    limitExceeded,
   };
 }
 

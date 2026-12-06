@@ -1,8 +1,11 @@
 import { createClient } from "@supabase/supabase-js";
 
-const url = process.env.NEXT_PUBLIC_SUPABASE_URL || "https://ytleanepebzqmunjpwnt.supabase.co";
-const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inl0bGVhbmVwZWJ6cW11bmpwd250Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU0NDg2MzksImV4cCI6MjExMTAyNDYzOX0.9_ZESBbzs50_0mAa5P9Akuz76HLUiEXJc5PRGmmC2J0";
-const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inl0bGVhbmVwZWJ6cW11bmpwd250Iiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5NTQ0ODYzOSwiZXhwIjoyMTExMDI0NjM5fQ.rsjkaKhSq2c07q4BW04Xn6-qCmFaXRYae7b42KNdnb8";
+const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+if (!url || !anonKey || !serviceKey) {
+  throw new Error("Missing NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, or SUPABASE_SERVICE_ROLE_KEY.");
+}
 
 const client = createClient(url, anonKey);
 const admin = createClient(url, serviceKey);

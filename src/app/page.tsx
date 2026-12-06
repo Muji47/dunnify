@@ -121,10 +121,10 @@ export default function Home() {
       </div>
 
       {/* Navigation */}
-      <header className="border-b border-white/[0.08] backdrop-blur-md sticky top-0 z-50 bg-[#080F1C]/80">
-        <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center space-x-3 shrink-0">
-            <Logo size="md" />
+      <header className="border-b border-white/[0.08] backdrop-blur-md sticky top-0 z-50 bg-[#080F1C]/80 overflow-x-clip">
+        <div className="max-w-7xl mx-auto px-3.5 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center space-x-2 sm:space-x-3 shrink-0">
+            <Logo size="sm" />
             <span className="text-[10px] uppercase font-mono tracking-wider bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full hidden sm:inline-block">
               For Stripe
             </span>
@@ -140,16 +140,16 @@ export default function Home() {
             </Link>
           </nav>
 
-          <div className="flex items-center space-x-3 shrink-0">
+          <div className="flex items-center space-x-1.5 sm:space-x-3 shrink-0">
             <Link
               href="/login"
-              className="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold text-slate-300 hover:text-white hover:bg-white/[0.04] transition"
+              className="px-2.5 sm:px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold text-slate-300 hover:text-white hover:bg-white/[0.04] transition whitespace-nowrap"
             >
               Sign In
             </Link>
             <Link
               href="/signup"
-              className="px-4 py-2 rounded-xl text-xs sm:text-sm font-bold bg-emerald-500 hover:bg-emerald-400 text-black transition shadow-lg shadow-emerald-500/20"
+              className="px-3 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-bold bg-emerald-500 hover:bg-emerald-400 text-black transition shadow-lg shadow-emerald-500/20 whitespace-nowrap"
             >
               Start Free Trial
             </Link>
@@ -597,7 +597,7 @@ export default function Home() {
               Pays For Itself With 1 Saved Customer
             </h2>
             <p className="text-slate-400 max-w-xl mx-auto text-sm sm:text-base">
-              No per-seat fees. No locked enterprise contracts. 30-day money-back guarantee.
+              No per-seat fees. No locked enterprise contracts. 14-day money-back guarantee.
             </p>
           </div>
 
@@ -614,7 +614,7 @@ export default function Home() {
                 </div>
                 <ul className="space-y-3 text-xs text-slate-300">
                   <li className="flex items-center gap-2">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400" /> Up to $5,000 monthly recovered
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" /> Up to $10,000 monthly recovered
                   </li>
                   <li className="flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" /> Instant WhatsApp Dunning
@@ -650,7 +650,7 @@ export default function Home() {
                 </div>
                 <ul className="space-y-3 text-xs text-slate-200">
                   <li className="flex items-center gap-2">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400" /> Up to $20,000 monthly recovered
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" /> Up to $50,000 monthly recovered
                   </li>
                   <li className="flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" /> 3-Stage Dunning Sequence

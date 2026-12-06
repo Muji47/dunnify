@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getAuthenticatedMerchant, unauthorizedResponse } from "@/lib/auth";
+import {
+  getAuthenticatedMerchant,
+  unauthorizedResponse,
+  demoReadOnlyResponse,
+} from "@/lib/auth";
 import { createPolarCheckoutSession, PlanTier } from "@/lib/polar";
 
 export async function POST(req: NextRequest) {
@@ -7,6 +11,12 @@ export async function POST(req: NextRequest) {
     const auth = await getAuthenticatedMerchant();
     if (!auth.authenticated || !auth.merchant) {
       return unauthorizedResponse("Please sign in to upgrade your plan.");
+    }
+
+    if (auth.isDemo) {
+      return demoReadOnlyResponse(
+        "Billing checkout is disabled in Demo mode. Sign up for a free account to start your 14-day trial and subscribe."
+      );
     }
 
     const body = await req.json().catch(() => ({}));
@@ -31,7 +41,7 @@ export async function POST(req: NextRequest) {
   } catch (err: any) {
     console.error("[Polar Checkout Error]", err);
     return NextResponse.json(
-      { error: err.message || "Failed to initialize checkout" },
+      { error: "Unable to initialize billing checkout right now. Please try again shortly." },
       { status: 500 }
     );
   }

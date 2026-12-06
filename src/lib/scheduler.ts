@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { db, DunningStage, RecoveryEvent } from "./db";
 import {
   sendWhatsAppDunningMessage,
@@ -55,15 +56,17 @@ export async function initiateDunningSequence(
   }
 
   const merchant = await db.getMerchant(params.merchantId);
-  const payToken = `tok_${Math.random().toString(36).substring(2, 10)}_${Date.now().toString(36)}`;
+  const payToken = `tok_${crypto.randomBytes(18).toString("base64url")}`;
   const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app").replace(/\/$/, "");
   const actionUrl = `${appUrl}/pay/${payToken}`;
 
-  const isOptedOut = params.customerPhone ? await db.isCustomerOptedOut(params.customerPhone) : false;
+  const isOptedOut = params.customerPhone
+    ? await db.isCustomerOptedOut(params.customerPhone, merchant.id)
+    : false;
   const hasPhone = Boolean(params.customerPhone && params.customerPhone.trim().length > 5 && !isOptedOut);
 
-  // 2. Create the Recovery Event
-  const recoveryEvent = await db.createRecoveryEvent({
+  // 2. Atomically create the Recovery Event (eliminates parallel duplicate webhook race conditions)
+  const { event: recoveryEvent, created } = await db.createRecoveryEventIfNotExists({
     merchant_id: merchant.id,
     stripe_invoice_id: params.stripeInvoiceId,
     stripe_customer_id: params.stripeCustomerId,
@@ -82,8 +85,23 @@ export async function initiateDunningSequence(
     plan_name: params.planName || "Monthly Subscription",
   });
 
-  // Billing Gate: Pause automated outbound WhatsApp/Email dispatches if merchant trial/plan expired
-  const billingState = evaluateMerchantBilling(merchant);
+  if (!created) {
+    console.log(
+      `[Dunnify Scheduler] Atomic idempotency: Invoice ${params.stripeInvoiceId} already tracked (${recoveryEvent.status}).`
+    );
+    const messages = await db.getDunningMessagesForEvent(recoveryEvent.id);
+    return {
+      recoveryEvent,
+      stage1Dispatched: messages.some((m) => m.stage === 1 && m.status !== "scheduled"),
+      channelUsed: recoveryEvent.customer_phone ? "whatsapp" : "email",
+      dispatchResult: { idempotent: true, eventId: recoveryEvent.id },
+      stagesScheduled: messages.length,
+    };
+  }
+
+  // Billing Gate: Pause automated outbound WhatsApp/Email dispatches if merchant trial/plan expired or monthly limit reached
+  const monthlyRecovered = await db.getMonthlyRecoveredVolume(merchant.id);
+  const billingState = evaluateMerchantBilling(merchant, monthlyRecovered);
   if (!billingState.canRunAutomation) {
     console.warn(
       `[Dunnify Billing Gate] Merchant ${merchant.email} subscription is ${billingState.status}. Event recorded, outbound automation paused until plan upgrade.`
@@ -173,12 +191,12 @@ export async function initiateDunningSequence(
       merchantId: merchant.id,
     });
 
-    stage1Status = stage1DispatchResult.success ? "delivered" : "failed" as any;
-    stage1SentAt = new Date().toISOString();
+    stage1Status = stage1DispatchResult.success ? "delivered" : ("failed" as any);
+    stage1SentAt = stage1DispatchResult.success ? new Date().toISOString() : undefined;
   }
 
   // Record Stage 1
-  await db.createDunningMessage({
+  const msg1 = await db.createDunningMessage({
     recovery_event_id: recoveryEvent.id,
     stage: 1,
     channel: "whatsapp",
@@ -232,8 +250,8 @@ export async function initiateDunningSequence(
     action_url: actionUrl,
   });
 
-  // Schedule delayed serverless jobs in Upstash QStash queue (awaited so Vercel serverless never drops them)
-  await Promise.all([
+  // Schedule delayed serverless jobs in Upstash QStash queue (including Stage 1 if deferred by quiet hours)
+  const qstashJobs: Promise<any>[] = [
     scheduleDunningMessageWithQStash({
       eventId: recoveryEvent.id,
       stage: 2,
@@ -246,10 +264,23 @@ export async function initiateDunningSequence(
       scheduledFor: stage3Delivery.scheduledTime,
       dunningMessageId: msg3.id,
     }),
-  ]);
+  ];
 
-  // Fire real-time alert into Slack
-  notifySlackPaymentFailed({
+  if (stage1Delivery.isQuietHours) {
+    qstashJobs.unshift(
+      scheduleDunningMessageWithQStash({
+        eventId: recoveryEvent.id,
+        stage: 1,
+        scheduledFor: stage1Delivery.scheduledTime,
+        dunningMessageId: msg1.id,
+      })
+    );
+  }
+
+  await Promise.all(qstashJobs);
+
+  // Fire real-time alert into merchant's Slack (awaited so Vercel serverless does not drop it)
+  await notifySlackPaymentFailed({
     amount: params.amount,
     currency: params.currency,
     customerName: params.customerName,
@@ -276,11 +307,26 @@ export async function initiateDunningSequence(
  * Automatically called when Stripe fires `invoice.payment_succeeded`.
  * Cancels all remaining scheduled reminders (Stage 2, Stage 3).
  */
-export async function triggerCircuitBreaker(stripeInvoiceId: string, recoveredAmount?: number) {
-  const event = await db.getRecoveryEventByInvoiceId(stripeInvoiceId);
+export async function triggerCircuitBreaker(
+  stripeInvoiceId: string,
+  recoveredAmount?: number,
+  merchantId?: string,
+  paymentMethod?: string
+) {
+  const event = await db.getRecoveryEventByInvoiceId(stripeInvoiceId, merchantId);
   if (!event) {
     console.warn(`[Circuit Breaker] No recovery event found for invoice ${stripeInvoiceId}`);
     return { success: false, reason: "event_not_found" };
+  }
+
+  // Idempotent short-circuit: do not re-fire Slack alerts on already-recovered invoices
+  if (event.status === "RECOVERED") {
+    return {
+      success: true,
+      alreadyRecovered: true,
+      cancelledMessagesCount: 0,
+      recoveryEvent: event,
+    };
   }
 
   // Cancel any scheduled messages
@@ -297,14 +343,14 @@ export async function triggerCircuitBreaker(stripeInvoiceId: string, recoveredAm
     `[Circuit Breaker Activated] Invoice ${stripeInvoiceId} RECOVERED! Cancelled ${cancelledCount} pending dunning message(s).`
   );
 
-  // Fire real-time celebration to merchant's Slack channel
-  notifySlackPaymentRecovered({
+  // Fire real-time celebration to merchant's Slack channel (awaited for Vercel serverless)
+  await notifySlackPaymentRecovered({
     amount: recoveredAmount !== undefined ? recoveredAmount : event.amount,
     currency: event.currency,
     customerName: event.customer_name,
     customerEmail: event.customer_email,
     planName: event.plan_name,
-    paymentMethod: "apple_pay",
+    paymentMethod: paymentMethod || "card",
     payToken: event.pay_token,
     merchantId: event.merchant_id,
     recoveredAt: new Date().toISOString(),
@@ -318,29 +364,45 @@ export async function triggerCircuitBreaker(stripeInvoiceId: string, recoveredAm
 }
 
 /**
- * Processes scheduled messages that are due for delivery.
+ * Processes scheduled messages that are due for delivery using an indexed SQL query.
  */
 export async function processDueScheduledMessages(merchantId?: string): Promise<{
   processedCount: number;
   results: any[];
 }> {
-  const allMessages = await db.listAllMessages();
-  const now = new Date();
-  const dueMessages = allMessages.filter(
-    (m) => m.status === "scheduled" && new Date(m.scheduled_for) <= now
-  );
-
+  const dueMessages = await db.listDueScheduledMessages(new Date().toISOString());
   const results: any[] = [];
 
   for (const msg of dueMessages) {
     const event = await db.getRecoveryEventById(msg.recovery_event_id);
-    if (merchantId && event && event.merchant_id && event.merchant_id !== merchantId) {
-      continue;
-    }
-    if (!event || event.status === "RECOVERED" || event.whatsapp_opted_out) {
-      // Circuit breaker & opt-out safety: if already recovered or opted out, cancel
+    if (!event) {
       await db.updateDunningMessage(msg.id, { status: "cancelled" });
       continue;
+    }
+
+    // Fail-closed multi-tenant isolation
+    if (merchantId && (!event.merchant_id || event.merchant_id !== merchantId)) {
+      continue;
+    }
+
+    if (event.status === "RECOVERED" || event.whatsapp_opted_out) {
+      await db.updateDunningMessage(msg.id, { status: "cancelled" });
+      continue;
+    }
+
+    // Enforce merchant billing gate on Stage 2 / Stage 3 dispatches
+    if (event.merchant_id) {
+      const merchant = await db.getMerchantByIdOrNull(event.merchant_id);
+      if (merchant) {
+        const monthlyRecovered = await db.getMonthlyRecoveredVolume(merchant.id);
+        const billing = evaluateMerchantBilling(merchant, monthlyRecovered);
+        if (!billing.canRunAutomation) {
+          console.warn(
+            `[Dunnify Billing Gate] Skipping scheduled msg ${msg.id} for ${merchant.email} (${billing.status}).`
+          );
+          continue;
+        }
+      }
     }
 
     if (msg.channel === "whatsapp" && event.customer_phone) {
@@ -359,7 +421,7 @@ export async function processDueScheduledMessages(merchantId?: string): Promise<
       const sentStatus = dispatchResult.success ? "delivered" : "failed";
       await db.updateDunningMessage(msg.id, {
         status: sentStatus,
-        sent_at: new Date().toISOString(),
+        sent_at: dispatchResult.success ? new Date().toISOString() : undefined,
         message_id: dispatchResult.messageId,
         error_message: dispatchResult.error,
       });

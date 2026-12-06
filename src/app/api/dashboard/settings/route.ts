@@ -6,6 +6,9 @@ import {
   sanitizeMerchantForClient,
   unauthorizedResponse,
   demoReadOnlyResponse,
+  validateAlertWebhookUrl,
+  QUIET_HOURS_REGEX,
+  META_PHONE_ID_REGEX,
 } from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
@@ -19,7 +22,16 @@ export async function POST(req: NextRequest) {
       return demoReadOnlyResponse();
     }
 
-    const body = await req.json();
+    let body: any;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400 });
+    }
+
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ error: "Invalid request body." }, { status: 400 });
+    }
 
     // Strict field whitelist (prevents mass-assignment of id, email, plan_tier, etc.)
     const safeUpdates: Partial<Merchant> = {};
@@ -28,16 +40,37 @@ export async function POST(req: NextRequest) {
       safeUpdates.quiet_hours_enabled = body.quiet_hours_enabled;
     }
     if (typeof body.quiet_hours_start === "string") {
-      safeUpdates.quiet_hours_start = body.quiet_hours_start;
+      const val = body.quiet_hours_start.trim();
+      if (!QUIET_HOURS_REGEX.test(val)) {
+        return NextResponse.json(
+          { error: "quiet_hours_start must use valid 24h HH:MM format (e.g. 22:00)." },
+          { status: 400 }
+        );
+      }
+      safeUpdates.quiet_hours_start = val;
     }
     if (typeof body.quiet_hours_end === "string") {
-      safeUpdates.quiet_hours_end = body.quiet_hours_end;
+      const val = body.quiet_hours_end.trim();
+      if (!QUIET_HOURS_REGEX.test(val)) {
+        return NextResponse.json(
+          { error: "quiet_hours_end must use valid 24h HH:MM format (e.g. 08:00)." },
+          { status: 400 }
+        );
+      }
+      safeUpdates.quiet_hours_end = val;
     }
     if (typeof body.company_name === "string" && body.company_name.trim()) {
-      safeUpdates.company_name = body.company_name.trim();
+      safeUpdates.company_name = body.company_name.trim().slice(0, 120);
     }
     if (typeof body.meta_whatsapp_phone_number_id === "string") {
-      safeUpdates.meta_whatsapp_phone_number_id = body.meta_whatsapp_phone_number_id.trim();
+      const phoneId = body.meta_whatsapp_phone_number_id.trim();
+      if (phoneId && !META_PHONE_ID_REGEX.test(phoneId)) {
+        return NextResponse.json(
+          { error: "Meta Phone Number ID must be a 6-20 digit numeric ID." },
+          { status: 400 }
+        );
+      }
+      safeUpdates.meta_whatsapp_phone_number_id = phoneId;
     }
 
     // Only update secret fields if the user entered a fresh non-masked value
@@ -51,7 +84,14 @@ export async function POST(req: NextRequest) {
       safeUpdates.meta_whatsapp_token = body.meta_whatsapp_token.trim();
     }
     if (typeof body.slack_webhook_url === "string" && !isMaskedSecret(body.slack_webhook_url)) {
-      safeUpdates.slack_webhook_url = body.slack_webhook_url.trim();
+      const webhookUrl = body.slack_webhook_url.trim();
+      if (webhookUrl) {
+        const check = validateAlertWebhookUrl(webhookUrl);
+        if (!check.valid) {
+          return NextResponse.json({ error: check.error }, { status: 400 });
+        }
+      }
+      safeUpdates.slack_webhook_url = webhookUrl;
     }
 
     const updated = await db.updateMerchantSettings(auth.merchant.id, safeUpdates);

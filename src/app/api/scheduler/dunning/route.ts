@@ -1,15 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
+import crypto from "crypto";
 import { processDueScheduledMessages } from "@/lib/scheduler";
 import { db, DunningStage } from "@/lib/db";
 import { sendWhatsAppDunningMessage } from "@/lib/whatsapp";
 import { qstashReceiver } from "@/lib/qstash";
-import { getAuthenticatedMerchant, unauthorizedResponse } from "@/lib/auth";
+import { evaluateMerchantBilling } from "@/lib/polar";
+import {
+  getAuthenticatedMerchant,
+  unauthorizedResponse,
+  demoReadOnlyResponse,
+} from "@/lib/auth";
 
 function hasValidCronSecret(req: NextRequest): boolean {
-  const cronSecret = process.env.CRON_SECRET;
+  const cronSecret = process.env.CRON_SECRET?.trim();
   if (!cronSecret) return false;
-  const authHeader = req.headers.get("authorization");
-  return authHeader === `Bearer ${cronSecret}`;
+  const authHeader = req.headers.get("authorization") || "";
+  const expected = `Bearer ${cronSecret}`;
+  const a = Buffer.from(authHeader, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 export async function POST(req: NextRequest) {
@@ -22,17 +32,29 @@ export async function POST(req: NextRequest) {
 
     // 1. Check Upstash QStash signature
     if (signature && qstashReceiver) {
+      const appUrl = (
+        process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app"
+      ).replace(/\/$/, "");
+      const canonicalUrl = `${appUrl}/api/scheduler/dunning`;
       try {
         await qstashReceiver.verify({
           signature,
           body: rawBodyText,
-          url: req.url,
+          url: canonicalUrl,
         });
         isAuthorizedService = true;
-        console.log("[QStash Inbound] Verified signature successfully.");
-      } catch (err: any) {
-        console.error("[QStash Signature Error] Invalid signature:", err.message);
-        return NextResponse.json({ error: "Invalid QStash signature" }, { status: 401 });
+      } catch {
+        try {
+          await qstashReceiver.verify({
+            signature,
+            body: rawBodyText,
+            url: req.url,
+          });
+          isAuthorizedService = true;
+        } catch (err: any) {
+          console.error("[QStash Signature Error] Invalid signature:", err.message);
+          return NextResponse.json({ error: "Invalid QStash signature" }, { status: 401 });
+        }
       }
     }
 
@@ -41,60 +63,70 @@ export async function POST(req: NextRequest) {
       isAuthorizedService = true;
     }
 
-    // 3. Otherwise require authenticated merchant session (strictly scoped to their tenant!)
+    // 3. Otherwise require real authenticated merchant session (Demo mode strictly blocked)
     if (!isAuthorizedService) {
       const auth = await getAuthenticatedMerchant();
       if (!auth.authenticated || !auth.merchant) {
         return unauthorizedResponse("Unauthorized scheduler trigger");
       }
+      if (auth.isDemo) {
+        return demoReadOnlyResponse(
+          "Scheduler actions are disabled in Demo mode. Sign up for a free account to run live recovery queues."
+        );
+      }
       scopedMerchantId = auth.merchant.id;
     }
 
-    // Parse payload
+    // Parse payload strictly (return 400 on malformed JSON instead of falling through)
     let body: any = {};
-    if (rawBodyText) {
+    if (rawBodyText.trim()) {
       try {
         body = JSON.parse(rawBodyText);
       } catch {
-        // empty body
+        return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400 });
       }
     }
 
-    const { eventId, stage, dunningMessageId, advanceHours } = body as {
+    const { eventId, stage, dunningMessageId, advanceHours } = (body || {}) as {
       eventId?: string;
       stage?: DunningStage;
       dunningMessageId?: string;
       advanceHours?: number;
     };
 
-    // Mode A: Time-Machine Simulation (scoped strictly to the caller's merchant if user-triggered)
-    if (advanceHours && advanceHours > 0) {
-      const allMessages = await db.listAllMessages();
+    // Mode A: Time-Machine Simulation (scoped strictly to the caller's merchant)
+    if (advanceHours !== undefined) {
+      const hours = Number(advanceHours);
+      if (!Number.isFinite(hours) || hours <= 0 || hours > 720) {
+        return NextResponse.json(
+          { error: "advanceHours must be a number between 1 and 720." },
+          { status: 400 }
+        );
+      }
+
+      const cutoffIso = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+      const eligibleMessages = await db.listDueScheduledMessages(cutoffIso);
       const allowedEventIds = scopedMerchantId
         ? new Set(
             (await db.listRecoveryEvents({ merchant_id: scopedMerchantId })).map((e) => e.id)
           )
         : null;
 
-      const cutoffTime = new Date(Date.now() + advanceHours * 3600 * 1000);
       let acceleratedCount = 0;
-
-      for (const msg of allMessages) {
+      for (const msg of eligibleMessages) {
         if (allowedEventIds && !allowedEventIds.has(msg.recovery_event_id)) {
           continue;
         }
-        if (msg.status === "scheduled" && new Date(msg.scheduled_for) <= cutoffTime) {
-          await db.updateDunningMessage(msg.id, {
-            scheduled_for: new Date(Date.now() - 1000).toISOString(),
-          });
-          acceleratedCount++;
-        }
+        await db.updateDunningMessage(msg.id, {
+          scheduled_for: new Date(Date.now() - 1000).toISOString(),
+        });
+        acceleratedCount++;
       }
 
       const processResult = await processDueScheduledMessages(scopedMerchantId);
       return NextResponse.json({
         status: "time_machine_advanced",
-        advanceHours,
+        advanceHours: hours,
         acceleratedCount,
         processedCount: processResult.processedCount,
         results: processResult.results,
@@ -102,18 +134,36 @@ export async function POST(req: NextRequest) {
     }
 
     // Mode B: Targeted Single Message Dispatch (from QStash delayed job)
-    if (eventId && stage) {
+    if (eventId && stage !== undefined) {
+      if (stage !== 1 && stage !== 2 && stage !== 3) {
+        return NextResponse.json({ error: "Invalid stage (must be 1, 2, or 3)." }, { status: 400 });
+      }
+
       const event = await db.getRecoveryEventById(eventId);
       if (!event) {
         return NextResponse.json({ error: "Recovery event not found" }, { status: 404 });
       }
-      if (scopedMerchantId && event.merchant_id && event.merchant_id !== scopedMerchantId) {
+      // Fail-closed multi-tenant check
+      if (scopedMerchantId && (!event.merchant_id || event.merchant_id !== scopedMerchantId)) {
         return NextResponse.json({ error: "Forbidden" }, { status: 403 });
       }
 
+      // Cross-tenant IDOR protection: verify dunningMessageId actually belongs to this event!
+      let verifiedMessageId: string | undefined = undefined;
+      if (dunningMessageId) {
+        const msg = await db.getDunningMessageById(dunningMessageId);
+        if (!msg || msg.recovery_event_id !== event.id) {
+          return NextResponse.json(
+            { error: "dunningMessageId does not belong to the specified recovery event." },
+            { status: 403 }
+          );
+        }
+        verifiedMessageId = msg.id;
+      }
+
       if (event.status === "RECOVERED" || event.whatsapp_opted_out) {
-        if (dunningMessageId) {
-          await db.updateDunningMessage(dunningMessageId, { status: "cancelled" });
+        if (verifiedMessageId) {
+          await db.updateDunningMessage(verifiedMessageId, { status: "cancelled" });
         }
         return NextResponse.json({
           status: "circuit_breaker_active",
@@ -121,10 +171,39 @@ export async function POST(req: NextRequest) {
         });
       }
 
+      // Enforce billing gate on delayed Stage 1/2/3 dispatches
+      if (event.merchant_id) {
+        const merchant = await db.getMerchantByIdOrNull(event.merchant_id);
+        if (merchant) {
+          const monthlyRecovered = await db.getMonthlyRecoveredVolume(merchant.id);
+          const billing = evaluateMerchantBilling(merchant, monthlyRecovered);
+          if (!billing.canRunAutomation) {
+            return NextResponse.json({
+              status: "billing_paused",
+              reason: billing.status,
+              message: "Outbound dispatch paused until subscription is active.",
+            });
+          }
+        }
+      }
+
+      if (!event.customer_phone) {
+        if (verifiedMessageId) {
+          await db.updateDunningMessage(verifiedMessageId, {
+            status: "failed",
+            error_message: "Missing customer phone number for WhatsApp dispatch.",
+          });
+        }
+        return NextResponse.json(
+          { error: "Recovery event has no customer phone number." },
+          { status: 400 }
+        );
+      }
+
       const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app").replace(/\/$/, "");
       const actionUrl = `${appUrl}/pay/${event.pay_token}`;
       const dispatchResult = await sendWhatsAppDunningMessage({
-        recipientPhone: event.customer_phone || "+1 (555) 019-2834",
+        recipientPhone: event.customer_phone,
         customerName: event.customer_name,
         amount: event.amount,
         currency: event.currency,
@@ -137,10 +216,10 @@ export async function POST(req: NextRequest) {
 
       const messageStatus = dispatchResult.success ? "delivered" : "failed";
 
-      if (dunningMessageId) {
-        await db.updateDunningMessage(dunningMessageId, {
+      if (verifiedMessageId) {
+        await db.updateDunningMessage(verifiedMessageId, {
           status: messageStatus,
-          sent_at: new Date().toISOString(),
+          sent_at: dispatchResult.success ? new Date().toISOString() : undefined,
           message_id: dispatchResult.messageId,
           error_message: dispatchResult.error,
         });
@@ -149,11 +228,11 @@ export async function POST(req: NextRequest) {
           recovery_event_id: event.id,
           stage,
           channel: "whatsapp",
-          recipient: event.customer_phone || "Customer",
+          recipient: event.customer_phone,
           status: messageStatus,
           message_id: dispatchResult.messageId,
           scheduled_for: new Date().toISOString(),
-          sent_at: new Date().toISOString(),
+          sent_at: dispatchResult.success ? new Date().toISOString() : undefined,
           body: dispatchResult.body,
           action_url: actionUrl,
           error_message: dispatchResult.error,
@@ -183,7 +262,6 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
-  // Require either Vercel Cron Authorization header OR authenticated merchant session
   const isCron = hasValidCronSecret(req);
   let scopedMerchantId: string | undefined = undefined;
 
@@ -192,6 +270,9 @@ export async function GET(req: NextRequest) {
     if (!auth.authenticated || !auth.merchant) {
       return unauthorizedResponse("Unauthorized cron/scheduler access");
     }
+    if (auth.isDemo) {
+      return demoReadOnlyResponse("Scheduler inspection is disabled in Demo mode.");
+    }
     scopedMerchantId = auth.merchant.id;
   }
 
@@ -199,8 +280,8 @@ export async function GET(req: NextRequest) {
   const action = searchParams.get("action");
 
   if (action === "status") {
-    const allMessages = await db.listAllMessages();
-    let scheduled = allMessages.filter((m) => m.status === "scheduled");
+    const farFuture = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
+    let scheduled = await db.listDueScheduledMessages(farFuture);
     if (scopedMerchantId) {
       const allowedEventIds = new Set(
         (await db.listRecoveryEvents({ merchant_id: scopedMerchantId })).map((e) => e.id)

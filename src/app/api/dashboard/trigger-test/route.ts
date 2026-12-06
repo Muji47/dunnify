@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
+import crypto from "crypto";
 import { initiateDunningSequence } from "@/lib/scheduler";
-import { getAuthenticatedMerchant, unauthorizedResponse } from "@/lib/auth";
+import {
+  getAuthenticatedMerchant,
+  unauthorizedResponse,
+  demoReadOnlyResponse,
+} from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
   try {
@@ -9,7 +14,19 @@ export async function POST(req: NextRequest) {
       return unauthorizedResponse();
     }
 
-    const body = await req.json();
+    if (auth.isDemo) {
+      return demoReadOnlyResponse(
+        "Demo mode is read-only and cannot trigger live database writes or outbound messages. Create a free account to run live tests."
+      );
+    }
+
+    let body: any;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400 });
+    }
+
     const {
       customerName,
       customerEmail,
@@ -17,9 +34,17 @@ export async function POST(req: NextRequest) {
       amount,
       planName,
       failureReason,
-    } = body;
+    } = body || {};
 
-    const randomSuffix = Math.random().toString(36).substring(2, 8);
+    const parsedAmount = amount === undefined || amount === null ? 249.0 : Number(amount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 1_000_000) {
+      return NextResponse.json(
+        { error: "Amount must be a positive number between 0.01 and 1,000,000." },
+        { status: 400 }
+      );
+    }
+
+    const randomSuffix = crypto.randomBytes(6).toString("hex");
     const invoiceId = `in_test_${randomSuffix}`;
     const customerId = `cus_test_${randomSuffix}`;
 
@@ -27,13 +52,13 @@ export async function POST(req: NextRequest) {
       merchantId: auth.merchant.id,
       stripeInvoiceId: invoiceId,
       stripeCustomerId: customerId,
-      customerName: customerName || "Alex Sterling",
-      customerEmail: customerEmail || "alex@sterlinggrowth.io",
-      customerPhone: customerPhone ? customerPhone.trim() : undefined,
-      amount: Number(amount) || 249.0,
+      customerName: typeof customerName === "string" && customerName.trim() ? customerName.trim().slice(0, 120) : "Alex Sterling",
+      customerEmail: typeof customerEmail === "string" && customerEmail.trim() ? customerEmail.trim().slice(0, 160) : "alex@sterlinggrowth.io",
+      customerPhone: typeof customerPhone === "string" && customerPhone.trim() ? customerPhone.trim().slice(0, 32) : undefined,
+      amount: parsedAmount,
       currency: "USD",
-      planName: planName || "SaaS Growth Monthly",
-      failureReason: failureReason || "Card expired / soft decline",
+      planName: typeof planName === "string" && planName.trim() ? planName.trim().slice(0, 120) : "SaaS Growth Monthly",
+      failureReason: typeof failureReason === "string" && failureReason.trim() ? failureReason.trim().slice(0, 160) : "Card expired / soft decline",
       hostedInvoiceUrl: `https://pay.stripe.com/invoice/${invoiceId}`,
     });
 

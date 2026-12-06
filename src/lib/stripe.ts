@@ -22,11 +22,12 @@ export interface FailedPaymentPayload {
 }
 
 export function parseFailedInvoice(invoice: Stripe.Invoice): FailedPaymentPayload {
-  const amount = invoice.amount_due
-    ? invoice.amount_due / 100
-    : (invoice as any).total
-    ? (invoice as any).total / 100
-    : 149.0;
+  const amount =
+    typeof invoice.amount_due === "number"
+      ? invoice.amount_due / 100
+      : typeof (invoice as any).total === "number"
+      ? (invoice as any).total / 100
+      : 0;
 
   const currency = (invoice.currency || "usd").toUpperCase();
   const customerId =

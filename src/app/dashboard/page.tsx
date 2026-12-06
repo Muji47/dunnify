@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useRef, useCallback } from "react";
+import { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import confetti from "canvas-confetti";
@@ -205,11 +205,10 @@ export default function DashboardPage() {
         (payload) => {
           const record = (payload.new || payload.old) as any;
           // Multi-tenant Realtime filter: ignore events belonging to other merchants
-          if (merchantIdRef.current && record?.merchant_id && record.merchant_id !== merchantIdRef.current) {
+          if (!merchantIdRef.current || !record?.merchant_id || record.merchant_id !== merchantIdRef.current) {
             return;
           }
 
-          console.log("[Supabase Realtime recovery_events]", payload.eventType, payload);
           setRealtimeEventCount((prev) => prev + 1);
 
           if (payload.eventType === "INSERT") {
@@ -302,12 +301,11 @@ export default function DashboardPage() {
         "postgres_changes",
         { event: "*", schema: "public", table: "dunning_messages" },
         (payload) => {
-          console.log("[Supabase Realtime dunning_messages]", payload.eventType, payload);
-          setRealtimeEventCount((prev) => prev + 1);
-
           const msg = payload.new as any;
+          if (!msg?.recovery_event_id) return;
           setSelectedEventForTimeline((prev: any) => {
             if (prev && prev.id === msg.recovery_event_id) {
+              setRealtimeEventCount((c) => c + 1);
               openTimeline(prev);
             }
             return prev;
@@ -345,9 +343,13 @@ export default function DashboardPage() {
           planName: testForm.planName,
         }),
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setIsTestModalOpen(false);
         await fetchData();
+      } else {
+        setTimeMachineFeedback(data.error || "Unable to trigger test event.");
+        setTimeout(() => setTimeMachineFeedback(null), 5000);
       }
     } catch (err) {
       console.error(err);
@@ -502,13 +504,17 @@ export default function DashboardPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ advanceHours: hours }),
       });
-      const data = await res.json();
-      setTimeMachineFeedback(
-        `Time-Machine advanced +${hours}h: ${data.acceleratedCount ?? 0} scheduled message(s) accelerated, ${data.processedCount ?? 0} dispatched.`
-      );
-      await fetchData();
-      if (selectedEventForTimeline) {
-        await openTimeline(selectedEventForTimeline);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setTimeMachineFeedback(data.error || "Time-Machine is unavailable in Demo mode.");
+      } else {
+        setTimeMachineFeedback(
+          `Time-Machine advanced +${hours}h: ${data.acceleratedCount ?? 0} scheduled message(s) accelerated, ${data.processedCount ?? 0} dispatched.`
+        );
+        await fetchData();
+        if (selectedEventForTimeline) {
+          await openTimeline(selectedEventForTimeline);
+        }
       }
       setTimeout(() => setTimeMachineFeedback(null), 6000);
     } catch (err) {
@@ -541,6 +547,38 @@ export default function DashboardPage() {
       console.error(err);
     }
   };
+
+  // Derive live KPIs directly from events so top KPI cards, Channel Split, and Funnel never drift out of sync
+  const liveKpis = useMemo(() => {
+    if (!events || events.length === 0) return kpis;
+    let totalRecoveredCash = 0;
+    let totalFailedVolume = 0;
+    let recoveredCount = 0;
+    let pendingCount = 0;
+
+    for (const ev of events) {
+      const amt = Number(ev.amount || 0);
+      totalFailedVolume += amt;
+      if (ev.status === "RECOVERED") {
+        totalRecoveredCash += amt;
+        recoveredCount++;
+      } else if (ev.status === "PENDING" || ev.status === "PHONE_MISSING") {
+        pendingCount++;
+      }
+    }
+
+    const recoveryRate = events.length > 0 ? Number(((recoveredCount / events.length) * 100).toFixed(1)) : 0;
+    return {
+      totalRecoveredCash: Math.round(totalRecoveredCash),
+      recoveryRate,
+      retainedARR: Math.round(totalRecoveredCash * 12),
+      activePipelines: pendingCount,
+      totalFailedVolume: Math.round(totalFailedVolume),
+      totalAtRiskCustomers: events.length,
+    };
+  }, [events, kpis]);
+
+  const emailLiftMultiplier = liveKpis.recoveryRate > 0 ? (liveKpis.recoveryRate / 18).toFixed(1) : "0.0";
 
   // Filter events
   const filteredEvents = events.filter((ev) => {
@@ -789,7 +827,7 @@ export default function DashboardPage() {
               <DollarSign className="w-4 h-4 text-emerald-400" />
             </div>
             <div className="text-3xl sm:text-4xl font-black text-slate-50 font-mono tracking-tight mb-2">
-              ${kpis.totalRecoveredCash.toLocaleString()}
+              ${liveKpis.totalRecoveredCash.toLocaleString()}
             </div>
             <div className="flex items-center gap-1.5 text-xs text-emerald-400 font-medium">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
@@ -805,10 +843,10 @@ export default function DashboardPage() {
               <TrendingUp className="w-4 h-4 text-teal-400" />
             </div>
             <div className="text-3xl sm:text-4xl font-black text-slate-50 font-mono tracking-tight mb-2">
-              {kpis.recoveryRate}%
+              {liveKpis.recoveryRate}%
             </div>
             <div className="text-xs text-slate-400">
-              <strong className="text-teal-400 font-semibold">3.8x higher</strong> than email-only dunning
+              <strong className="text-teal-400 font-semibold">{emailLiftMultiplier}x lift</strong> vs 18% email benchmark
             </div>
           </div>
 
@@ -820,7 +858,7 @@ export default function DashboardPage() {
               <ShieldCheck className="w-4 h-4 text-emerald-400" />
             </div>
             <div className="text-3xl sm:text-4xl font-black text-emerald-400 font-mono tracking-tight mb-2">
-              +${kpis.retainedARR.toLocaleString()}
+              +${liveKpis.retainedARR.toLocaleString()}
             </div>
             <div className="text-xs text-slate-400">
               Annualized recurring savings
@@ -835,7 +873,7 @@ export default function DashboardPage() {
               <Clock className="w-4 h-4 text-cyan-400" />
             </div>
             <div className="text-3xl sm:text-4xl font-black text-slate-50 font-mono tracking-tight mb-2">
-              {kpis.activePipelines}
+              {liveKpis.activePipelines}
             </div>
             <div className="text-xs text-slate-400">
               Involuntarily churned accounts in grace
@@ -844,7 +882,7 @@ export default function DashboardPage() {
         </div>
 
         {/* Visual Recovery Analytics & Stage Funnel */}
-        <RecoveryAnalytics events={events} kpis={kpis} />
+        <RecoveryAnalytics events={events} kpis={liveKpis} />
 
         {/* Live Recovery Table Container */}
         <div className="bg-[#111C2E] border border-white/[0.08] rounded-2xl shadow-2xl overflow-hidden">
@@ -874,12 +912,12 @@ export default function DashboardPage() {
               </div>
 
               {/* Status Filter Tabs */}
-              <div className="flex bg-[#080F1C] p-0.5 rounded-xl border border-white/[0.08] text-xs">
-                {(["ALL", "RECOVERED", "PENDING", "PHONE_MISSING"] as const).map((status) => (
+              <div className="flex flex-wrap bg-[#080F1C] p-0.5 rounded-xl border border-white/[0.08] text-xs">
+                {(["ALL", "RECOVERED", "PENDING", "OPTED_OUT", "PHONE_MISSING"] as const).map((status) => (
                   <button
                     key={status}
                     onClick={() => setStatusFilter(status)}
-                    className={`px-3 py-1 rounded-lg font-medium transition cursor-pointer ${
+                    className={`px-3 py-1 rounded-lg font-medium transition cursor-pointer whitespace-nowrap ${
                       statusFilter === status
                         ? "bg-white/10 text-white shadow"
                         : "text-slate-400 hover:text-slate-200"
@@ -891,6 +929,8 @@ export default function DashboardPage() {
                       ? "Recovered"
                       : status === "PENDING"
                       ? "Pending"
+                      : status === "OPTED_OUT"
+                      ? "Opted Out"
                       : "Missing Phone"}
                   </button>
                 ))}
@@ -954,13 +994,13 @@ export default function DashboardPage() {
 
                       {/* Channel */}
                       <td className="py-4 px-5">
-                        {ev.customer_phone ? (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                        {ev.customer_phone && !ev.whatsapp_opted_out && ev.status !== "OPTED_OUT" ? (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 whitespace-nowrap">
                             <MessageSquare className="w-3 h-3 text-emerald-400" />
                             WhatsApp
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-blue-500/10 text-blue-300 border border-blue-500/20">
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-blue-500/10 text-blue-300 border border-blue-500/20 whitespace-nowrap">
                             <Mail className="w-3 h-3 text-blue-400" />
                             Email Fallback
                           </span>
@@ -999,6 +1039,12 @@ export default function DashboardPage() {
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">
                             <AlertCircle className="w-3 h-3 text-rose-400" />
                             PHONE MISSING
+                          </span>
+                        )}
+                        {ev.status === "OPTED_OUT" && (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-500/15 text-slate-300 border border-slate-500/30 whitespace-nowrap">
+                            <AlertCircle className="w-3 h-3 text-slate-400" />
+                            OPTED OUT
                           </span>
                         )}
                         {ev.status === "CHURNED" && (

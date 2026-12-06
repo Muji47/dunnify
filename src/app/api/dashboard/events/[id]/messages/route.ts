@@ -19,8 +19,8 @@ export async function GET(
       return NextResponse.json({ error: "Event not found" }, { status: 404 });
     }
 
-    // Strict multi-tenant isolation: prevent accessing another merchant's recovery event
-    if (event.merchant_id && event.merchant_id !== auth.merchant.id) {
+    // Strict multi-tenant isolation (fail closed on missing/null merchant_id)
+    if (!event.merchant_id || event.merchant_id !== auth.merchant.id) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 

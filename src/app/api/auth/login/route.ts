@@ -6,8 +6,13 @@ import { sanitizeMerchantForClient } from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { email, password, isDemo } = body;
+    let body: any;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
+    }
+    const { email, password, isDemo } = body || {};
 
     const cookieStore = await cookies();
 

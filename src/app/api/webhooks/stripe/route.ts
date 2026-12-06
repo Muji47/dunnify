@@ -2,32 +2,50 @@ import { NextRequest, NextResponse } from "next/server";
 import Stripe from "stripe";
 import { stripe as defaultStripe, parseFailedInvoice } from "@/lib/stripe";
 import { initiateDunningSequence, triggerCircuitBreaker } from "@/lib/scheduler";
-import { db } from "@/lib/db";
+import { db, UUID_REGEX } from "@/lib/db";
 
 export async function POST(req: NextRequest) {
   try {
     const body = await req.text();
     const signature = req.headers.get("stripe-signature");
 
-    // Multi-tenant merchant lookup via ?merchant_id=... (from 60-Second Stripe Setup Wizard)
+    // Multi-tenant merchant lookup via ?merchant_id=... (strict UUID validation; never falls back to founder merchant)
     const { searchParams } = new URL(req.url);
-    const merchantIdParam = searchParams.get("merchant_id") || undefined;
-    const merchant = await db.getMerchant(
-      merchantIdParam && merchantIdParam !== "default" ? merchantIdParam : undefined
-    );
+    const merchantIdParam = searchParams.get("merchant_id")?.trim();
 
-    const webhookSecret =
-      merchant?.stripe_webhook_secret || process.env.STRIPE_WEBHOOK_SECRET;
-    const stripeApiKey =
-      merchant?.stripe_restricted_key || process.env.STRIPE_SECRET_KEY;
+    let merchant = null;
+    let webhookSecret: string | undefined;
+    let stripeApiKey: string | undefined;
+
+    if (merchantIdParam && merchantIdParam !== "default") {
+      if (!UUID_REGEX.test(merchantIdParam)) {
+        return NextResponse.json({ error: "Invalid merchant_id parameter." }, { status: 400 });
+      }
+      merchant = await db.getMerchantByIdOrNull(merchantIdParam);
+      if (!merchant) {
+        return NextResponse.json({ error: "Merchant workspace not found." }, { status: 404 });
+      }
+      // Strict multi-tenant isolation: tenant webhooks MUST verify against their own stored signing secret
+      webhookSecret = merchant.stripe_webhook_secret?.trim();
+      stripeApiKey = merchant.stripe_restricted_key?.trim();
+      if (!webhookSecret) {
+        return NextResponse.json(
+          { error: "Stripe webhook signing secret is not configured for this merchant workspace." },
+          { status: 400 }
+        );
+      }
+    } else {
+      merchant = await db.getMerchant();
+      webhookSecret = merchant?.stripe_webhook_secret || process.env.STRIPE_WEBHOOK_SECRET;
+      stripeApiKey = merchant?.stripe_restricted_key || process.env.STRIPE_SECRET_KEY;
+    }
+
     const stripeClient = stripeApiKey
       ? new Stripe(stripeApiKey, { apiVersion: "2025-02-24.acacia" as any })
       : defaultStripe;
 
     let event: any;
 
-    // STRICT SECURITY: When a webhook signing secret is configured (always true in production),
-    // require and cryptographically verify the stripe-signature header. Never accept unsigned JSON.
     if (webhookSecret) {
       if (!signature) {
         console.warn("[Dunnify Webhook] Rejected unsigned request (missing stripe-signature header).");
@@ -51,7 +69,6 @@ export async function POST(req: NextRequest) {
         { status: 500 }
       );
     } else {
-      // Local dev only (when no STRIPE_WEBHOOK_SECRET is configured)
       try {
         event = JSON.parse(body);
       } catch {
@@ -66,21 +83,29 @@ export async function POST(req: NextRequest) {
         const invoice = event.data?.object || event.invoice || event;
         const payload = parseFailedInvoice(invoice);
 
-        // If Stripe invoice omitted phone number, enrich directly from Stripe Customer API
+        // If Stripe invoice omitted phone/name/email, enrich directly from Stripe Customer API
         if (
-          !payload.customerPhone &&
           stripeClient &&
           payload.customerId &&
-          payload.customerId.startsWith("cus_")
+          payload.customerId.startsWith("cus_") &&
+          (!payload.customerPhone ||
+            payload.customerName === "Stripe Subscriber" ||
+            payload.customerEmail.endsWith("@billing.example.com"))
         ) {
           try {
             const customer = await stripeClient.customers.retrieve(payload.customerId);
             if (!("deleted" in customer && customer.deleted)) {
-              if (customer.phone) payload.customerPhone = customer.phone;
-              if ((!payload.customerName || payload.customerName === "Valued Customer") && customer.name) {
+              if (!payload.customerPhone && customer.phone) payload.customerPhone = customer.phone;
+              if (
+                (!payload.customerName || payload.customerName === "Stripe Subscriber") &&
+                customer.name
+              ) {
                 payload.customerName = customer.name;
               }
-              if ((!payload.customerEmail || payload.customerEmail === "customer@example.com") && customer.email) {
+              if (
+                (!payload.customerEmail || payload.customerEmail.endsWith("@billing.example.com")) &&
+                customer.email
+              ) {
                 payload.customerEmail = customer.email;
               }
             }
@@ -92,12 +117,8 @@ export async function POST(req: NextRequest) {
           }
         }
 
-        console.log(
-          `[Dunnify Alert] Payment failed for ${payload.customerName} (${payload.customerEmail}): ${payload.amount} ${payload.currency}`
-        );
-
         const sequenceResult = await initiateDunningSequence({
-          merchantId: merchant?.id,
+          merchantId: merchant.id,
           stripeInvoiceId: payload.invoiceId,
           stripeCustomerId: payload.customerId,
           customerName: payload.customerName,
@@ -122,42 +143,32 @@ export async function POST(req: NextRequest) {
 
       case "invoice.payment_succeeded": {
         const invoice = event.data?.object || event.invoice || event;
-        const amount = invoice.amount_paid
-          ? invoice.amount_paid / 100
-          : invoice.amount_due
-          ? invoice.amount_due / 100
-          : undefined;
+        const amount =
+          typeof invoice.amount_paid === "number"
+            ? invoice.amount_paid / 100
+            : typeof invoice.amount_due === "number"
+            ? invoice.amount_due / 100
+            : undefined;
 
-        console.log(
-          `[Dunnify Success] Payment succeeded for invoice ${invoice.id}: +$${amount || 0} RECOVERED!`
-        );
-
-        const circuitBreakerResult = await triggerCircuitBreaker(invoice.id, amount);
-
-        let savedRecord = await db.getRecoveryEventByInvoiceId(invoice.id);
-        if (!savedRecord) {
-          savedRecord = await db.createRecoveryEvent({
-            merchant_id: merchant?.id,
-            stripe_invoice_id: invoice.id,
-            stripe_customer_id:
-              typeof invoice.customer === "string"
-                ? invoice.customer
-                : invoice.customer?.id || "cus_default",
-            customer_name: invoice.customer_name || "Stripe Subscriber",
-            customer_email: invoice.customer_email || "billing@example.com",
-            customer_phone: invoice.customer_phone || undefined,
-            amount: amount || 149.0,
-            currency: (invoice.currency || "USD").toUpperCase(),
-            status: "RECOVERED",
-            failure_reason: "Resolved",
-            attempt_count: 1,
-            hosted_invoice_url: invoice.hosted_invoice_url,
-            pay_token: `tok_${Math.random().toString(36).substring(2, 10)}`,
-            current_stage: 1,
-            plan_name: "Monthly Subscription",
-            recovered_at: new Date().toISOString(),
+        // Only count as RECOVERED if this invoice was previously tracked as a failed payment for this merchant!
+        // Ordinary healthy subscription renewals must NOT inflate Recovered Cash / ARR KPIs.
+        const existingEvent = await db.getRecoveryEventByInvoiceId(invoice.id, merchant.id);
+        if (!existingEvent) {
+          return NextResponse.json({
+            status: "ignored_healthy_invoice",
+            event: "invoice.payment_succeeded",
+            invoiceId: invoice.id,
           });
         }
+
+        const circuitBreakerResult = await triggerCircuitBreaker(
+          invoice.id,
+          amount,
+          merchant.id,
+          "card"
+        );
+
+        const savedRecord = await db.getRecoveryEventById(existingEvent.id);
 
         return NextResponse.json({
           status: "processed",
@@ -175,7 +186,7 @@ export async function POST(req: NextRequest) {
   } catch (error: any) {
     console.error("[Dunnify Webhook Error]:", error);
     return NextResponse.json(
-      { error: "Internal Server Error", message: error.message },
+      { error: "Internal Server Error" },
       { status: 500 }
     );
   }

@@ -19,7 +19,7 @@ export const qstashReceiver =
 
 export async function scheduleDunningMessageWithQStash(params: {
   eventId: string;
-  stage: 2 | 3;
+  stage: 1 | 2 | 3;
   scheduledFor: Date;
   dunningMessageId?: string;
 }) {

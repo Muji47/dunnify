@@ -6,8 +6,13 @@ import { sanitizeMerchantForClient } from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { email, password, name, companyName, planTier } = body;
+    let body: any;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
+    }
+    const { email, password, name, companyName, planTier } = body || {};
 
     if (!email || !password || !name) {
       return NextResponse.json(
@@ -36,7 +41,17 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
-    // Provision dedicated multi-tenant merchant record in database
+    // Prevent duplicate/already-registered email signup from overwriting existing merchant record
+    const isDuplicateEmail =
+      Array.isArray(data.user?.identities) && data.user.identities.length === 0;
+    if (isDuplicateEmail) {
+      return NextResponse.json(
+        { error: "An account with this email already exists. Please sign in instead." },
+        { status: 409 }
+      );
+    }
+
+    // Provision dedicated multi-tenant merchant record (never overwrites existing email)
     const merchant = await db.createMerchant({
       id: data.user?.id,
       email,
@@ -54,9 +69,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       success: true,
       requiresEmailConfirmation: !data.session,
-      user: data.user,
+      user: data.user ? { id: data.user.id, email: data.user.email } : null,
       merchant: sanitizeMerchantForClient(merchant, false),
-      session: data.session,
     });
   } catch (err: any) {
     return NextResponse.json(

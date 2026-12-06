@@ -1,49 +1,57 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
-import { db } from "@/lib/db";
+import { db, normalizePhoneDigits } from "@/lib/db";
 import { sendWhatsAppDunningMessage } from "@/lib/whatsapp";
 
-// Default fallback verify token if not configured in env
-const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || "dunnify_meta_verify_token_2026";
+function safeCompare(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 function verifyMetaSignature(rawBody: string, signatureHeader: string | null): boolean {
-  const appSecret = process.env.META_APP_SECRET;
-  // If META_APP_SECRET is configured, strictly require valid X-Hub-Signature-256 HMAC
-  if (!appSecret) return true;
+  const appSecret = process.env.META_APP_SECRET?.trim();
+  // Fail closed in production whenever META_APP_SECRET is not configured
+  if (!appSecret) {
+    if (process.env.NODE_ENV === "production") {
+      console.error("[Meta WhatsApp Webhook] META_APP_SECRET is not configured in production; rejecting webhook.");
+      return false;
+    }
+    return true;
+  }
   if (!signatureHeader || !signatureHeader.startsWith("sha256=")) return false;
 
   const expected =
     "sha256=" +
     crypto.createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex");
 
-  const sigBuf = Buffer.from(signatureHeader, "utf8");
-  const expBuf = Buffer.from(expected, "utf8");
-  if (sigBuf.length !== expBuf.length) return false;
-
-  return crypto.timingSafeEqual(sigBuf, expBuf);
+  return safeCompare(signatureHeader, expected);
 }
 
 /**
  * GET Handler: Meta Webhook Verification Handshake
- * Meta sends hub.mode, hub.verify_token, and hub.challenge
  */
 export async function GET(req: NextRequest) {
+  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN?.trim();
   const { searchParams } = new URL(req.url);
   const mode = searchParams.get("hub.mode");
   const token = searchParams.get("hub.verify_token");
   const challenge = searchParams.get("hub.challenge");
 
   if (mode && token) {
-    if (mode === "subscribe" && token === VERIFY_TOKEN) {
+    if (!verifyToken) {
+      return new Response("Webhook verify token not configured", { status: 500 });
+    }
+    if (mode === "subscribe" && challenge && safeCompare(token, verifyToken)) {
       console.log("[Meta WhatsApp Webhook] Challenge handshake verified successfully!");
       return new Response(challenge, {
         status: 200,
         headers: { "Content-Type": "text/plain" },
       });
-    } else {
-      console.warn("[Meta WhatsApp Webhook] Verification token mismatch.");
-      return new Response("Forbidden", { status: 403 });
     }
+    console.warn("[Meta WhatsApp Webhook] Verification token mismatch.");
+    return new Response("Forbidden", { status: 403 });
   }
 
   return NextResponse.json({ status: "whatsapp_webhook_active" });
@@ -51,7 +59,7 @@ export async function GET(req: NextRequest) {
 
 /**
  * POST Handler: Inbound Message & Delivery Receipt Processing
- * Handles delivery receipts & "STOP" / opt-out compliance
+ * Handles delivery receipts & tenant-scoped "STOP" / opt-out compliance
  */
 export async function POST(req: NextRequest) {
   try {
@@ -63,29 +71,41 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Invalid Meta signature" }, { status: 401 });
     }
 
-    const body = JSON.parse(rawBody);
+    let body: any;
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
+    }
 
-    if (body.object !== "whatsapp_business_account") {
+    if (body?.object !== "whatsapp_business_account") {
       return NextResponse.json({ error: "Invalid webhook object" }, { status: 400 });
     }
 
-    const entries = body.entry || [];
+    const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app").replace(/\/$/, "");
+    const entries = Array.isArray(body.entry) ? body.entry : [];
+
     for (const entry of entries) {
-      const changes = entry.changes || [];
+      const changes = Array.isArray(entry?.changes) ? entry.changes : [];
       for (const change of changes) {
-        const val = change.value;
+        const val = change?.value;
         if (!val) continue;
 
-        // 1. Process Delivery Status Updates (sent, delivered, read, failed)
-        if (val.statuses && Array.isArray(val.statuses)) {
-          for (const statusObj of val.statuses) {
-            const messageId = statusObj.id;
-            const status = statusObj.status; // "sent" | "delivered" | "read" | "failed"
-            console.log(`[Meta Status Receipt] Message ${messageId} -> ${status}`);
+        // Resolve tenant merchant from Meta metadata.phone_number_id (if merchant uses dedicated number)
+        const receivingPhoneNumberId = val.metadata?.phone_number_id;
+        const scopedMerchant = receivingPhoneNumberId
+          ? await db.getMerchantByWhatsAppPhoneId(receivingPhoneNumberId)
+          : null;
+        const scopedMerchantId = scopedMerchant?.id;
 
-            // Update in DB if matched
-            const allMessages = await db.listAllMessages();
-            const matchedMsg = allMessages.find((m) => m.message_id === messageId);
+        // 1. Process Delivery Status Updates (indexed lookup by external message_id)
+        if (Array.isArray(val.statuses)) {
+          for (const statusObj of val.statuses) {
+            const messageId = statusObj?.id;
+            const status = statusObj?.status;
+            if (!messageId || !status) continue;
+
+            const matchedMsg = await db.getDunningMessageByExternalId(messageId);
             if (matchedMsg) {
               const mappedStatus =
                 status === "read"
@@ -95,49 +115,44 @@ export async function POST(req: NextRequest) {
                   : status === "failed"
                   ? "failed"
                   : "sent";
-              await db.updateDunningMessage(matchedMsg.id, {
-                status: mappedStatus,
-              });
+              await db.updateDunningMessage(matchedMsg.id, { status: mappedStatus });
             }
           }
         }
 
-        // 2. Process Inbound Messages (Customer replies, "STOP", etc.)
-        if (val.messages && Array.isArray(val.messages)) {
+        // 2. Process Inbound Messages (Customer replies, "STOP", "START")
+        if (Array.isArray(val.messages)) {
           for (const msg of val.messages) {
-            const senderPhone = msg.from; // e.g. "15550192834"
+            const senderPhone = typeof msg?.from === "string" ? msg.from.trim() : "";
+            const senderDigits = normalizePhoneDigits(senderPhone);
+            // Ignore empty/malformed sender numbers (prevents mass opt-out bug)
+            if (!senderDigits) continue;
+
             const messageBody =
               msg.text?.body ||
               msg.button?.text ||
               msg.interactive?.button_reply?.title ||
               "";
-            const cleanText = messageBody.trim().toUpperCase();
-
-            console.log(`[Meta Inbound Message] From ${senderPhone}: "${messageBody}"`);
+            const cleanText = String(messageBody).trim().toUpperCase();
 
             // OPT-OUT RULE: STOP, UNSUBSCRIBE, CANCEL, HALT, QUIT, END
             const optOutKeywords = ["STOP", "UNSUBSCRIBE", "CANCEL", "HALT", "QUIT", "END"];
-            const isOptOut = optOutKeywords.includes(cleanText);
-
-            if (isOptOut) {
-              console.log(
-                `[Compliance Action] Customer ${senderPhone} requested STOP. Executing opt-out...`
-              );
-              const optOutResult = await db.optOutCustomerByPhone(senderPhone);
+            if (optOutKeywords.includes(cleanText)) {
+              const optOutResult = await db.optOutCustomerByPhone(senderDigits, scopedMerchantId);
               console.log(
                 `[Compliance Action] Opted out ${optOutResult.optedOutCount} event(s), cancelled ${optOutResult.cancelledMessagesCount} pending message(s).`
               );
 
-              // Send compliant acknowledgment message back via WhatsApp
               await sendWhatsAppDunningMessage({
-                recipientPhone: senderPhone,
+                recipientPhone: senderDigits,
                 customerName: "Subscriber",
                 amount: 0,
                 currency: "USD",
                 planName: "Service",
-                actionUrl: "https://dunnify.com",
+                actionUrl: appUrl,
                 stage: 1,
                 invoiceId: "opt_out_ack",
+                merchantId: scopedMerchantId,
                 customBody:
                   "You have unsubscribed from Dunnify billing updates. We will send any future invoice notices to your email. Reply START at any time to resume WhatsApp notifications.",
               });
@@ -147,9 +162,11 @@ export async function POST(req: NextRequest) {
 
             // OPT-IN RESUME RULE: START, UNSTOP, RESUBSCRIBE
             if (cleanText === "START" || cleanText === "RESUBSCRIBE" || cleanText === "UNSTOP") {
-              const allEvents = await db.listRecoveryEvents();
-              for (const ev of allEvents) {
-                if (ev.customer_phone && ev.customer_phone.includes(senderPhone)) {
+              const scopedEvents = await db.listRecoveryEvents(
+                scopedMerchantId ? { merchant_id: scopedMerchantId } : undefined
+              );
+              for (const ev of scopedEvents) {
+                if (normalizePhoneDigits(ev.customer_phone) === senderDigits) {
                   await db.updateRecoveryEvent(ev.id, {
                     whatsapp_opted_out: false,
                     status: ev.status === "OPTED_OUT" ? "PENDING" : ev.status,
@@ -158,14 +175,15 @@ export async function POST(req: NextRequest) {
               }
 
               await sendWhatsAppDunningMessage({
-                recipientPhone: senderPhone,
+                recipientPhone: senderDigits,
                 customerName: "Subscriber",
                 amount: 0,
                 currency: "USD",
                 planName: "Service",
-                actionUrl: "https://dunnify.com",
+                actionUrl: appUrl,
                 stage: 1,
                 invoiceId: "opt_in_ack",
+                merchantId: scopedMerchantId,
                 customBody:
                   "Welcome back! You have re-subscribed to payment recovery updates via WhatsApp.",
               });
@@ -173,17 +191,20 @@ export async function POST(req: NextRequest) {
               continue;
             }
 
-            // General customer query handler (e.g. "What is this bill for?")
-            const allEvents = await db.listRecoveryEvents();
-            const matchedEvent = allEvents.find(
-              (ev) => ev.customer_phone && ev.customer_phone.includes(senderPhone) && ev.status === "PENDING"
+            // General customer query handler (exact E.164 match, tenant-scoped)
+            const scopedEvents = await db.listRecoveryEvents(
+              scopedMerchantId
+                ? { merchant_id: scopedMerchantId, status: "PENDING" }
+                : { status: "PENDING" }
+            );
+            const matchedEvent = scopedEvents.find(
+              (ev) => normalizePhoneDigits(ev.customer_phone) === senderDigits
             );
 
             if (matchedEvent) {
-              const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app").replace(/\/$/, "");
-              const payLink = `${appUrl}/pay/${matchedEvent.pay_token}`;
+              const payLink = matchedEvent.hosted_invoice_url || `${appUrl}/pay/${matchedEvent.pay_token}`;
               await sendWhatsAppDunningMessage({
-                recipientPhone: senderPhone,
+                recipientPhone: senderDigits,
                 customerName: matchedEvent.customer_name,
                 amount: matchedEvent.amount,
                 currency: matchedEvent.currency,
@@ -192,7 +213,7 @@ export async function POST(req: NextRequest) {
                 stage: matchedEvent.current_stage,
                 invoiceId: matchedEvent.stripe_invoice_id,
                 merchantId: matchedEvent.merchant_id,
-                customBody: `Hi ${matchedEvent.customer_name}, we received your message. You can review your subscription invoice and securely settle in 10 seconds via Apple Pay or Card here:\n${payLink}\n\nReply STOP to unsubscribe.`,
+                customBody: `Hi ${matchedEvent.customer_name}, we received your message. You can review your subscription invoice and securely settle via Apple Pay or Card here:\n${payLink}\n\nReply STOP to unsubscribe.`,
               });
             }
           }

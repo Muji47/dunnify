@@ -23,6 +23,30 @@ export interface EmailDispatchResult {
   html: string;
 }
 
+function escapeHtml(value: string): string {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatCurrencySafe(amount: number, currency?: string): string {
+  const safeAmount = Number.isFinite(amount) ? amount : 0;
+  const safeCurrency = /^[A-Z]{3}$/.test((currency || "USD").toUpperCase())
+    ? (currency || "USD").toUpperCase()
+    : "USD";
+  try {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: safeCurrency,
+    }).format(safeAmount);
+  } catch {
+    return `$${safeAmount.toFixed(2)}`;
+  }
+}
+
 /**
  * Emergency Fallback Dunning Email Dispatcher
  * Triggered automatically when customer has no phone number on file.
@@ -30,12 +54,14 @@ export interface EmailDispatchResult {
 export async function sendEmergencyDunningEmail(
   options: EmailDispatchOptions
 ): Promise<EmailDispatchResult> {
-  const formattedAmount = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: options.currency,
-  }).format(options.amount);
+  const formattedAmount = formatCurrencySafe(options.amount, options.currency);
+  const safePlanName = escapeHtml(options.planName);
+  const safeCustomerName = escapeHtml(options.customerName);
+  const safeReason = options.reason ? escapeHtml(options.reason) : "";
+  const safeInvoiceId = escapeHtml(options.invoiceId);
+  const safePayUrl = /^https?:\/\//i.test(options.payUrl) ? escapeHtml(options.payUrl) : "#";
 
-  const subject = `Renewal reminder for your ${options.planName} subscription`;
+  const subject = `Renewal reminder for your ${options.planName.replace(/[\r\n]+/g, " ")} subscription`;
 
   const html = `<!DOCTYPE html>
 <html>
@@ -45,18 +71,18 @@ export async function sendEmergencyDunningEmail(
   <body style="margin:0;padding:32px 16px;background-color:#F8FAFC;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0F172A;">
     <div style="max-width:540px;margin:0 auto;background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:12px;padding:32px;">
       <div style="font-size:16px;font-weight:700;color:#0F172A;margin-bottom:20px;">Dunnify Billing</div>
-      <p style="font-size:15px;line-height:1.6;color:#334155;margin:0 0 16px;">Hi ${options.customerName},</p>
+      <p style="font-size:15px;line-height:1.6;color:#334155;margin:0 0 16px;">Hi ${safeCustomerName},</p>
       <p style="font-size:15px;line-height:1.6;color:#334155;margin:0 0 20px;">
-        We were unable to process your latest renewal of <strong>${formattedAmount}</strong> for <strong>${options.planName}</strong>${options.reason ? ` (${options.reason})` : ""}.
+        We were unable to process your latest renewal of <strong>${formattedAmount}</strong> for <strong>${safePlanName}</strong>${safeReason ? ` (${safeReason})` : ""}.
       </p>
       <p style="font-size:15px;line-height:1.6;color:#334155;margin:0 0 24px;">
         To keep your subscription active without interruption, please review your invoice and update your card details below:
       </p>
       <div style="margin:24px 0;">
-        <a href="${options.payUrl}" style="display:inline-block;background-color:#10B981;color:#FFFFFF;font-size:14px;font-weight:600;text-decoration:none;padding:12px 24px;border-radius:8px;">Review Invoice</a>
+        <a href="${safePayUrl}" style="display:inline-block;background-color:#10B981;color:#FFFFFF;font-size:14px;font-weight:600;text-decoration:none;padding:12px 24px;border-radius:8px;">Review Invoice</a>
       </div>
       <p style="font-size:13px;line-height:1.5;color:#64748B;margin:24px 0 0;border-top:1px solid #F1F5F9;padding-top:16px;">
-        Invoice ID: ${options.invoiceId}<br>
+        Invoice ID: ${safeInvoiceId}<br>
         If you have already updated your payment details, you can safely ignore this note or reply directly to this email for help.
       </p>
     </div>

@@ -6,6 +6,7 @@ import {
   isMaskedSecret,
   unauthorizedResponse,
   demoReadOnlyResponse,
+  validateAlertWebhookUrl,
 } from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
@@ -36,20 +37,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Strict SSRF safeguard: only allow official Slack or Discord webhook hosts
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(webhookUrl);
-    } catch {
-      return NextResponse.json({ error: "Invalid webhook URL format" }, { status: 400 });
-    }
-
-    const allowedHosts = ["hooks.slack.com", "discord.com", "discordapp.com"];
-    if (parsedUrl.protocol !== "https:" || !allowedHosts.includes(parsedUrl.hostname)) {
-      return NextResponse.json(
-        { error: "Only HTTPS Slack (hooks.slack.com) or Discord webhook URLs are allowed." },
-        { status: 400 }
-      );
+    // Strict SSRF safeguard: only allow official Slack /services/ or Discord /api/webhooks/ URLs
+    const urlCheck = validateAlertWebhookUrl(webhookUrl);
+    if (!urlCheck.valid) {
+      return NextResponse.json({ error: urlCheck.error }, { status: 400 });
     }
 
     const result = await sendSlackTestPing(webhookUrl);

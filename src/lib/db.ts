@@ -142,19 +142,67 @@ const supabaseKey =
 export const supabase: SupabaseClient | null =
   supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
 
+export const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function normalizePhoneDigits(phone?: string | null): string {
+  if (!phone) return "";
+  const digits = phone.replace(/[^0-9]/g, "");
+  return digits.length >= 7 ? digits : "";
+}
+
 // -------------------------------------------------------------
 // Database Access Layer (Unified API for Supabase / PostgreSQL / Disk DB)
 // -------------------------------------------------------------
 export const db = {
   // Merchant operations
-  async getMerchant(id: string = defaultMerchant.id): Promise<Merchant> {
+  async getMerchantByIdOrNull(id?: string | null): Promise<Merchant | null> {
+    if (!id || !UUID_REGEX.test(id)) return null;
+
     if (supabase) {
       const { data, error } = await supabase
         .from("merchants")
         .select("*")
         .eq("id", id)
-        .single();
+        .maybeSingle();
+      if (error) {
+        console.error("[Dunnify DB] getMerchantByIdOrNull error:", error.message);
+        return null;
+      }
+      return (data as Merchant) || null;
+    }
+
+    const disk = readDiskDb();
+    return disk.merchants[id] || null;
+  },
+
+  async getMerchantByWhatsAppPhoneId(phoneNumberId?: string | null): Promise<Merchant | null> {
+    if (!phoneNumberId || !/^\d{6,20}$/.test(phoneNumberId)) return null;
+
+    if (supabase) {
+      const { data, error } = await supabase
+        .from("merchants")
+        .select("*")
+        .eq("meta_whatsapp_phone_number_id", phoneNumberId)
+        .limit(1)
+        .maybeSingle();
       if (!error && data) return data as Merchant;
+      return null;
+    }
+
+    const disk = readDiskDb();
+    for (const m of Object.values(disk.merchants)) {
+      if (m.meta_whatsapp_phone_number_id === phoneNumberId) return m;
+    }
+    return null;
+  },
+
+  async getMerchant(id: string = defaultMerchant.id): Promise<Merchant> {
+    const found = await this.getMerchantByIdOrNull(id);
+    if (found) return found;
+
+    if (supabase && id === defaultMerchant.id) {
+      return defaultMerchant;
     }
 
     const disk = readDiskDb();
@@ -162,23 +210,35 @@ export const db = {
   },
 
   async getMerchantByEmail(email: string): Promise<Merchant | null> {
+    const normalized = email.trim().toLowerCase();
+    if (!normalized) return null;
+
     if (supabase) {
       const { data, error } = await supabase
         .from("merchants")
         .select("*")
-        .eq("email", email.toLowerCase())
-        .single();
+        .eq("email", normalized)
+        .maybeSingle();
       if (!error && data) return data as Merchant;
+      return null;
     }
 
     const disk = readDiskDb();
     for (const m of Object.values(disk.merchants)) {
-      if (m.email.toLowerCase() === email.toLowerCase()) return m;
+      if (m.email.toLowerCase() === normalized) return m;
     }
     return null;
   },
 
   async createMerchant(merchantData: Partial<Merchant> & { email: string; name: string }): Promise<Merchant> {
+    const normalizedEmail = merchantData.email.trim().toLowerCase();
+
+    // Prevent duplicate signup from overwriting an existing merchant's plan/trial/credentials
+    const existing = await this.getMerchantByEmail(normalizedEmail);
+    if (existing) {
+      return existing;
+    }
+
     const id = merchantData.id || (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : defaultMerchant.id);
     const now = new Date().toISOString();
 
@@ -191,7 +251,7 @@ export const db = {
     const newMerchant: Merchant = {
       id,
       name: merchantData.name,
-      email: merchantData.email.toLowerCase(),
+      email: normalizedEmail,
       company_name: merchantData.company_name || `${merchantData.name}'s Company`,
       plan_tier: tier,
       subscription_status: merchantData.subscription_status || "trialing",
@@ -209,17 +269,18 @@ export const db = {
     };
 
     if (supabase) {
-      try {
-        const { data, error } = await supabase
-          .from("merchants")
-          .upsert(newMerchant, { onConflict: "email" })
-          .select()
-          .single();
-        if (!error && data) return data as Merchant;
-        if (error) console.error("[Dunnify DB] Supabase createMerchant error:", error);
-      } catch (err) {
-        console.warn("[Dunnify DB] Supabase merchant upsert fallback:", err);
+      const { data, error } = await supabase
+        .from("merchants")
+        .insert(newMerchant)
+        .select()
+        .single();
+      if (!error && data) return data as Merchant;
+      // Handle race condition on unique email gracefully without overwriting
+      if (error?.code === "23505") {
+        const raced = await this.getMerchantByEmail(normalizedEmail);
+        if (raced) return raced;
       }
+      throw new Error(`Failed to provision merchant record: ${error?.message || "unknown error"}`);
     }
 
     const disk = readDiskDb();
@@ -230,17 +291,33 @@ export const db = {
   },
 
   async updateMerchantSettings(id: string, updates: Partial<Merchant>): Promise<Merchant> {
+    if (!UUID_REGEX.test(id)) {
+      throw new Error("Invalid merchant ID.");
+    }
+
+    if (supabase) {
+      const payload = {
+        ...updates,
+        updated_at: new Date().toISOString(),
+      };
+      const { data, error } = await supabase
+        .from("merchants")
+        .update(payload)
+        .eq("id", id)
+        .select()
+        .single();
+      if (error || !data) {
+        throw new Error(`Failed to persist merchant settings: ${error?.message || "merchant not found"}`);
+      }
+      return data as Merchant;
+    }
+
     const existing = await this.getMerchant(id);
     const updated = {
       ...existing,
       ...updates,
       updated_at: new Date().toISOString(),
     };
-
-    if (supabase) {
-      await supabase.from("merchants").update(updates).eq("id", id);
-    }
-
     const disk = readDiskDb();
     disk.merchants[id] = updated;
     writeDiskDb(disk);
@@ -269,7 +346,11 @@ export const db = {
         query = query.limit(filter.limit);
       }
       const { data, error } = await query;
-      if (!error && data) return data as RecoveryEvent[];
+      if (error) {
+        console.error("[Dunnify DB] listRecoveryEvents error:", error.message);
+        return [];
+      }
+      return (data as RecoveryEvent[]) || [];
     }
 
     const disk = readDiskDb();
@@ -291,32 +372,43 @@ export const db = {
   },
 
   async getRecoveryEventById(id: string): Promise<RecoveryEvent | null> {
+    if (!UUID_REGEX.test(id)) return null;
     if (supabase) {
       const { data, error } = await supabase
         .from("recovery_events")
         .select("*")
         .eq("id", id)
-        .single();
+        .maybeSingle();
       if (!error && data) return data as RecoveryEvent;
+      return null;
     }
 
     const disk = readDiskDb();
     return disk.recovery_events[id] || null;
   },
 
-  async getRecoveryEventByInvoiceId(invoiceId: string): Promise<RecoveryEvent | null> {
+  async getRecoveryEventByInvoiceId(
+    invoiceId: string,
+    merchantId?: string
+  ): Promise<RecoveryEvent | null> {
     if (supabase) {
-      const { data, error } = await supabase
+      let query = supabase
         .from("recovery_events")
         .select("*")
-        .eq("stripe_invoice_id", invoiceId)
-        .single();
+        .eq("stripe_invoice_id", invoiceId);
+      if (merchantId) {
+        query = query.eq("merchant_id", merchantId);
+      }
+      const { data, error } = await query.maybeSingle();
       if (!error && data) return data as RecoveryEvent;
+      return null;
     }
 
     const disk = readDiskDb();
     for (const ev of Object.values(disk.recovery_events)) {
-      if (ev.stripe_invoice_id === invoiceId) return ev;
+      if (ev.stripe_invoice_id === invoiceId && (!merchantId || ev.merchant_id === merchantId)) {
+        return ev;
+      }
     }
 
     return null;
@@ -328,8 +420,9 @@ export const db = {
         .from("recovery_events")
         .select("*")
         .eq("pay_token", token)
-        .single();
+        .maybeSingle();
       if (!error && data) return data as RecoveryEvent;
+      return null;
     }
 
     const disk = readDiskDb();
@@ -340,9 +433,9 @@ export const db = {
     return null;
   },
 
-  async createRecoveryEvent(
+  async createRecoveryEventIfNotExists(
     data: Omit<RecoveryEvent, "id" | "created_at" | "updated_at">
-  ): Promise<RecoveryEvent> {
+  ): Promise<{ event: RecoveryEvent; created: boolean }> {
     const id = (data as any).id || (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `00000000-0000-4000-8000-${Date.now().toString(16).padStart(12, "0")}`);
     const now = new Date().toISOString();
     const newEvent: RecoveryEvent = {
@@ -353,31 +446,63 @@ export const db = {
     };
 
     if (supabase) {
-      try {
-        const { data: inserted, error } = await supabase
-          .from("recovery_events")
-          .insert(newEvent)
-          .select()
-          .single();
-        if (!error && inserted) return inserted as RecoveryEvent;
-        if (error) console.error("[Dunnify DB] Supabase createRecoveryEvent error:", error);
-      } catch (e) {
-        console.warn("[Dunnify DB] Supabase insert fallback:", e);
+      const { data: inserted, error } = await supabase
+        .from("recovery_events")
+        .insert(newEvent)
+        .select()
+        .single();
+      if (!error && inserted) {
+        return { event: inserted as RecoveryEvent, created: true };
       }
+      // Atomic idempotency on parallel webhook race (unique constraint on stripe_invoice_id)
+      if (error?.code === "23505") {
+        const existing = await this.getRecoveryEventByInvoiceId(data.stripe_invoice_id);
+        if (existing) {
+          return { event: existing, created: false };
+        }
+      }
+      throw new Error(`Failed to create recovery event: ${error?.message || "unknown error"}`);
     }
 
-    // Persist to local disk DB
+    const existing = await this.getRecoveryEventByInvoiceId(data.stripe_invoice_id);
+    if (existing) {
+      return { event: existing, created: false };
+    }
+
     const disk = readDiskDb();
     disk.recovery_events[id] = newEvent;
     writeDiskDb(disk);
 
-    return newEvent;
+    return { event: newEvent, created: true };
+  },
+
+  async createRecoveryEvent(
+    data: Omit<RecoveryEvent, "id" | "created_at" | "updated_at">
+  ): Promise<RecoveryEvent> {
+    const { event } = await this.createRecoveryEventIfNotExists(data);
+    return event;
   },
 
   async updateRecoveryEvent(
     id: string,
     updates: Partial<RecoveryEvent>
   ): Promise<RecoveryEvent | null> {
+    if (!UUID_REGEX.test(id)) return null;
+
+    if (supabase) {
+      const { data, error } = await supabase
+        .from("recovery_events")
+        .update({ ...updates, updated_at: new Date().toISOString() })
+        .eq("id", id)
+        .select()
+        .maybeSingle();
+      if (error) {
+        console.error("[Dunnify DB] updateRecoveryEvent error:", error.message);
+        throw new Error(`Failed to update recovery event: ${error.message}`);
+      }
+      return (data as RecoveryEvent) || null;
+    }
+
     const existing = await this.getRecoveryEventById(id);
     if (!existing) return null;
 
@@ -386,15 +511,6 @@ export const db = {
       ...updates,
       updated_at: new Date().toISOString(),
     };
-
-    if (supabase) {
-      try {
-        const { error } = await supabase.from("recovery_events").update(updates).eq("id", id);
-        if (error) console.error("[Dunnify DB] updateRecoveryEvent error:", error);
-      } catch (e) {
-        console.warn("Supabase update error:", e);
-      }
-    }
 
     const disk = readDiskDb();
     disk.recovery_events[id] = updated;
@@ -405,17 +521,21 @@ export const db = {
 
   // Circuit Breaker: Cancels all pending dunning messages for an event
   async cancelPendingDunningMessages(eventId: string): Promise<number> {
-    let cancelledCount = 0;
     if (supabase) {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("dunning_messages")
         .update({ status: "cancelled" })
         .eq("recovery_event_id", eventId)
         .eq("status", "scheduled")
-        .select();
-      cancelledCount = data ? data.length : 0;
+        .select("id");
+      if (error) {
+        console.error("[Dunnify DB] cancelPendingDunningMessages error:", error.message);
+        return 0;
+      }
+      return data ? data.length : 0;
     }
 
+    let cancelledCount = 0;
     const disk = readDiskDb();
     for (const msg of Object.values(disk.dunning_messages)) {
       if (msg.recovery_event_id === eventId && msg.status === "scheduled") {
@@ -428,18 +548,26 @@ export const db = {
     return cancelledCount;
   },
 
-  // WhatsApp Compliance: Opts out customer by phone (e.g. STOP reply)
-  async optOutCustomerByPhone(phone: string): Promise<{
+  // WhatsApp Compliance: Opts out customer by normalized E.164 phone scoped to merchant
+  async optOutCustomerByPhone(
+    phone: string,
+    merchantId?: string
+  ): Promise<{
     optedOutCount: number;
     cancelledMessagesCount: number;
     events: RecoveryEvent[];
   }> {
-    const cleanPhone = phone.replace(/[^0-9+]/g, "");
-    const allEvents = await this.listRecoveryEvents();
-    const matchedEvents = allEvents.filter((ev) => {
-      if (!ev.customer_phone) return false;
-      const evPhone = ev.customer_phone.replace(/[^0-9+]/g, "");
-      return evPhone === cleanPhone || evPhone.endsWith(cleanPhone) || cleanPhone.endsWith(evPhone);
+    const cleanDigits = normalizePhoneDigits(phone);
+    if (!cleanDigits) {
+      return { optedOutCount: 0, cancelledMessagesCount: 0, events: [] };
+    }
+
+    const scopedEvents = await this.listRecoveryEvents(
+      merchantId ? { merchant_id: merchantId } : undefined
+    );
+    const matchedEvents = scopedEvents.filter((ev) => {
+      const evDigits = normalizePhoneDigits(ev.customer_phone);
+      return Boolean(evDigits) && evDigits === cleanDigits;
     });
 
     let cancelledMessagesCount = 0;
@@ -464,13 +592,29 @@ export const db = {
     };
   },
 
-  async isCustomerOptedOut(phone: string): Promise<boolean> {
-    const cleanPhone = phone.replace(/[^0-9+]/g, "");
-    const allEvents = await this.listRecoveryEvents();
+  async isCustomerOptedOut(phone: string, merchantId?: string): Promise<boolean> {
+    const cleanDigits = normalizePhoneDigits(phone);
+    if (!cleanDigits) return false;
+
+    if (supabase) {
+      let query = supabase
+        .from("recovery_events")
+        .select("customer_phone")
+        .eq("whatsapp_opted_out", true);
+      if (merchantId) {
+        query = query.eq("merchant_id", merchantId);
+      }
+      const { data, error } = await query;
+      if (error || !data) return false;
+      return data.some((ev: any) => normalizePhoneDigits(ev.customer_phone) === cleanDigits);
+    }
+
+    const allEvents = await this.listRecoveryEvents(
+      merchantId ? { merchant_id: merchantId } : undefined
+    );
     return allEvents.some((ev) => {
-      if (!ev.customer_phone || !ev.whatsapp_opted_out) return false;
-      const evPhone = ev.customer_phone.replace(/[^0-9+]/g, "");
-      return evPhone === cleanPhone || evPhone.endsWith(cleanPhone) || cleanPhone.endsWith(evPhone);
+      if (!ev.whatsapp_opted_out) return false;
+      return normalizePhoneDigits(ev.customer_phone) === cleanDigits;
     });
   },
 
@@ -487,17 +631,13 @@ export const db = {
     };
 
     if (supabase) {
-      try {
-        const { data: inserted, error } = await supabase
-          .from("dunning_messages")
-          .insert(newMsg)
-          .select()
-          .single();
-        if (!error && inserted) return inserted as DunningMessage;
-        if (error) console.error("[Dunnify DB] Supabase createDunningMessage error:", error);
-      } catch (e) {
-        // fallback
-      }
+      const { data: inserted, error } = await supabase
+        .from("dunning_messages")
+        .insert(newMsg)
+        .select()
+        .single();
+      if (!error && inserted) return inserted as DunningMessage;
+      throw new Error(`Failed to create dunning message: ${error?.message || "unknown error"}`);
     }
 
     const disk = readDiskDb();
@@ -507,22 +647,79 @@ export const db = {
     return newMsg;
   },
 
+  async getDunningMessageById(id: string): Promise<DunningMessage | null> {
+    if (!UUID_REGEX.test(id)) return null;
+    if (supabase) {
+      const { data, error } = await supabase
+        .from("dunning_messages")
+        .select("*")
+        .eq("id", id)
+        .maybeSingle();
+      if (!error && data) return data as DunningMessage;
+      return null;
+    }
+
+    const disk = readDiskDb();
+    return disk.dunning_messages[id] || null;
+  },
+
+  async getDunningMessageByExternalId(externalMessageId: string): Promise<DunningMessage | null> {
+    if (!externalMessageId) return null;
+    if (supabase) {
+      const { data, error } = await supabase
+        .from("dunning_messages")
+        .select("*")
+        .eq("message_id", externalMessageId)
+        .limit(1)
+        .maybeSingle();
+      if (!error && data) return data as DunningMessage;
+      return null;
+    }
+
+    const disk = readDiskDb();
+    return Object.values(disk.dunning_messages).find((m) => m.message_id === externalMessageId) || null;
+  },
+
+  async listDueScheduledMessages(cutoffIso: string): Promise<DunningMessage[]> {
+    if (supabase) {
+      const { data, error } = await supabase
+        .from("dunning_messages")
+        .select("*")
+        .eq("status", "scheduled")
+        .lte("scheduled_for", cutoffIso)
+        .order("scheduled_for", { ascending: true })
+        .limit(100);
+      if (error) {
+        console.error("[Dunnify DB] listDueScheduledMessages error:", error.message);
+        return [];
+      }
+      return (data as DunningMessage[]) || [];
+    }
+
+    const cutoffMs = new Date(cutoffIso).getTime();
+    const disk = readDiskDb();
+    return Object.values(disk.dunning_messages)
+      .filter((m) => m.status === "scheduled" && new Date(m.scheduled_for).getTime() <= cutoffMs)
+      .sort((a, b) => new Date(a.scheduled_for).getTime() - new Date(b.scheduled_for).getTime());
+  },
+
   async updateDunningMessage(
     id: string,
     updates: Partial<DunningMessage>
   ): Promise<DunningMessage | null> {
+    if (!UUID_REGEX.test(id)) return null;
     if (supabase) {
-      try {
-        const { data, error } = await supabase
-          .from("dunning_messages")
-          .update(updates)
-          .eq("id", id)
-          .select()
-          .single();
-        if (!error && data) return data as DunningMessage;
-      } catch (e) {
-        console.warn("[Dunnify DB] Supabase updateDunningMessage error:", e);
+      const { data, error } = await supabase
+        .from("dunning_messages")
+        .update(updates)
+        .eq("id", id)
+        .select()
+        .maybeSingle();
+      if (error) {
+        console.error("[Dunnify DB] Supabase updateDunningMessage error:", error.message);
+        return null;
       }
+      return (data as DunningMessage) || null;
     }
 
     const disk = readDiskDb();
@@ -539,6 +736,7 @@ export const db = {
   },
 
   async getDunningMessagesForEvent(eventId: string): Promise<DunningMessage[]> {
+    if (!UUID_REGEX.test(eventId)) return [];
     if (supabase) {
       const { data, error } = await supabase
         .from("dunning_messages")
@@ -546,6 +744,7 @@ export const db = {
         .eq("recovery_event_id", eventId)
         .order("created_at", { ascending: true });
       if (!error && data) return data as DunningMessage[];
+      return [];
     }
 
     const disk = readDiskDb();
@@ -559,14 +758,39 @@ export const db = {
       const { data } = await supabase
         .from("dunning_messages")
         .select("*")
-        .order("created_at", { ascending: false });
+        .order("created_at", { ascending: false })
+        .limit(500);
       if (data) return data as DunningMessage[];
+      return [];
     }
 
     const disk = readDiskDb();
     return Object.values(disk.dunning_messages).sort(
       (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
     );
+  },
+
+  async getMonthlyRecoveredVolume(merchantId: string): Promise<number> {
+    const startOfMonth = new Date();
+    startOfMonth.setUTCDate(1);
+    startOfMonth.setUTCHours(0, 0, 0, 0);
+    const startIso = startOfMonth.toISOString();
+
+    if (supabase) {
+      const { data, error } = await supabase
+        .from("recovery_events")
+        .select("amount")
+        .eq("merchant_id", merchantId)
+        .eq("status", "RECOVERED")
+        .gte("recovered_at", startIso);
+      if (error || !data) return 0;
+      return data.reduce((sum: number, row: any) => sum + Number(row.amount || 0), 0);
+    }
+
+    const events = await this.listRecoveryEvents({ merchant_id: merchantId, status: "RECOVERED" });
+    return events
+      .filter((e) => (e.recovered_at || e.updated_at) >= startIso)
+      .reduce((sum, e) => sum + Number(e.amount || 0), 0);
   },
 
   // Calculate live Merchant KPIs
