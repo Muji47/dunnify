@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { getAuthenticatedMerchant, unauthorizedResponse } from "@/lib/auth";
+import { maskEventForDemo, maskMessageForDemo } from "@/lib/demo-mask";
 
 export async function GET(
   req: NextRequest,
@@ -25,6 +26,15 @@ export async function GET(
     }
 
     const messages = await db.getDunningMessagesForEvent(id);
+
+    // The demo workspace is public: never return unmasked customer contact details.
+    if (auth.isDemo) {
+      return NextResponse.json({
+        event: maskEventForDemo(event),
+        messages: messages.map(maskMessageForDemo),
+      });
+    }
+
     return NextResponse.json({ event, messages });
   } catch (error: any) {
     return NextResponse.json({ error: error.message }, { status: 500 });

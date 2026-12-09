@@ -33,15 +33,41 @@ export interface ScheduledSequenceResult {
 }
 
 /**
+ * Thrown when a Stripe invoice ID is already tracked by a different merchant.
+ * stripe_invoice_id is globally unique, so this only happens when one tenant replays
+ * or forges another tenant's invoice ID. Callers must not reveal the existing event.
+ */
+export class InvoiceOwnershipConflictError extends Error {
+  constructor(invoiceId: string) {
+    super(`Invoice ${invoiceId} is already tracked by another workspace.`);
+    this.name = "InvoiceOwnershipConflictError";
+  }
+}
+
+function assertSameMerchant(event: RecoveryEvent, merchantId: string, invoiceId: string) {
+  if (event.merchant_id !== merchantId) {
+    console.warn(
+      `[Dunnify Scheduler] Cross-tenant invoice collision on ${invoiceId}: requested by ${merchantId}, owned by ${event.merchant_id ?? "none"}.`
+    );
+    throw new InvoiceOwnershipConflictError(invoiceId);
+  }
+}
+
+/**
  * Initiates the 3-Stage Dunning Sequence (Day 0, Day 2, Day 4).
  * Handles quiet hours check, missing phone fallback, and idempotent duplicate prevention.
  */
 export async function initiateDunningSequence(
   params: ScheduleSequenceParams
 ): Promise<ScheduledSequenceResult> {
-  // 1. Idempotency Check: Don't schedule duplicate events for the same Stripe invoice
+  const merchant = await db.getMerchant(params.merchantId);
+
+  // 1. Idempotency Check: Don't schedule duplicate events for the same Stripe invoice.
+  // The lookup is global (invoice IDs are unique), so verify the existing event belongs
+  // to this merchant before returning it, or another tenant's PII would leak back.
   const existingEvent = await db.getRecoveryEventByInvoiceId(params.stripeInvoiceId);
   if (existingEvent) {
+    assertSameMerchant(existingEvent, merchant.id, params.stripeInvoiceId);
     console.log(
       `[Dunnify Scheduler] Idempotent: Invoice ${params.stripeInvoiceId} already tracked (${existingEvent.status}).`
     );
@@ -55,7 +81,6 @@ export async function initiateDunningSequence(
     };
   }
 
-  const merchant = await db.getMerchant(params.merchantId);
   const payToken = `tok_${crypto.randomBytes(18).toString("base64url")}`;
   const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app").replace(/\/$/, "");
   const actionUrl = `${appUrl}/pay/${payToken}`;
@@ -86,6 +111,8 @@ export async function initiateDunningSequence(
   });
 
   if (!created) {
+    // Lost a race with a parallel insert: same ownership rule as the check above.
+    assertSameMerchant(recoveryEvent, merchant.id, params.stripeInvoiceId);
     console.log(
       `[Dunnify Scheduler] Atomic idempotency: Invoice ${params.stripeInvoiceId} already tracked (${recoveryEvent.status}).`
     );
@@ -363,49 +390,111 @@ export async function triggerCircuitBreaker(
   };
 }
 
+/** Queue page size, and the most reminders one sweep will dispatch (keeps a run inside serverless time limits). */
+const SWEEP_PAGE_SIZE = 200;
+const SWEEP_MAX_DISPATCHES = 100;
+const SWEEP_MAX_PAGES = 50;
+
 /**
- * Processes scheduled messages that are due for delivery using an indexed SQL query.
+ * Processes scheduled messages that are due for delivery.
+ *
+ * - Pages through the whole due queue instead of reading only the first 100 rows,
+ *   so messages that must stay queued (billing-paused tenants) can't starve everyone else.
+ * - With `merchantId`, the query itself is scoped to that tenant.
+ * - Each message is claimed atomically before sending, so overlapping sweeps
+ *   (cron + QStash + a manual click) never send the same reminder twice.
+ * - Merchant billing state is evaluated once per merchant per sweep, not per message.
  */
 export async function processDueScheduledMessages(merchantId?: string): Promise<{
   processedCount: number;
   results: any[];
 }> {
-  const dueMessages = await db.listDueScheduledMessages(new Date().toISOString());
+  const nowIso = new Date().toISOString();
   const results: any[] = [];
+  const eventCache = new Map<string, RecoveryEvent | null>();
+  const billingOkCache = new Map<string, boolean>();
 
-  for (const msg of dueMessages) {
-    const event = await db.getRecoveryEventById(msg.recovery_event_id);
-    if (!event) {
-      await db.updateDunningMessage(msg.id, { status: "cancelled" });
-      continue;
-    }
+  const getEvent = async (id: string) => {
+    if (!eventCache.has(id)) eventCache.set(id, await db.getRecoveryEventById(id));
+    return eventCache.get(id) ?? null;
+  };
 
-    // Fail-closed multi-tenant isolation
-    if (merchantId && (!event.merchant_id || event.merchant_id !== merchantId)) {
-      continue;
-    }
-
-    if (event.status === "RECOVERED" || event.whatsapp_opted_out) {
-      await db.updateDunningMessage(msg.id, { status: "cancelled" });
-      continue;
-    }
-
-    // Enforce merchant billing gate on Stage 2 / Stage 3 dispatches
-    if (event.merchant_id) {
-      const merchant = await db.getMerchantByIdOrNull(event.merchant_id);
+  const isBillingActive = async (id: string) => {
+    if (!billingOkCache.has(id)) {
+      const merchant = await db.getMerchantByIdOrNull(id);
+      let ok = true;
       if (merchant) {
         const monthlyRecovered = await db.getMonthlyRecoveredVolume(merchant.id);
         const billing = evaluateMerchantBilling(merchant, monthlyRecovered);
-        if (!billing.canRunAutomation) {
+        ok = billing.canRunAutomation;
+        if (!ok) {
           console.warn(
-            `[Dunnify Billing Gate] Skipping scheduled msg ${msg.id} for ${merchant.email} (${billing.status}).`
+            `[Dunnify Billing Gate] Holding scheduled reminders for ${merchant.email} (${billing.status}).`
           );
-          continue;
         }
       }
+      billingOkCache.set(id, ok);
     }
+    return billingOkCache.get(id)!;
+  };
 
-    if (msg.channel === "whatsapp" && event.customer_phone) {
+  // Rows we leave untouched stay "scheduled" and keep their place in the ordering;
+  // rows we claim or close drop out. So the next page starts after the rows we left.
+  // Page cap guards against looping on a row whose status update keeps failing.
+  let offset = 0;
+  for (let pageNo = 0; pageNo < SWEEP_MAX_PAGES && results.length < SWEEP_MAX_DISPATCHES; pageNo++) {
+    const page = await db.listDueScheduledMessages(nowIso, {
+      merchantId,
+      offset,
+      limit: SWEEP_PAGE_SIZE,
+    });
+    if (page.length === 0) break;
+
+    let leftInQueue = 0;
+    for (const msg of page) {
+      if (results.length >= SWEEP_MAX_DISPATCHES) break;
+
+      const event = await getEvent(msg.recovery_event_id);
+      if (!event) {
+        await db.updateDunningMessage(msg.id, { status: "cancelled" });
+        continue;
+      }
+
+      // Fail-closed multi-tenant isolation (defence in depth; the query is already scoped)
+      if (merchantId && event.merchant_id !== merchantId) {
+        leftInQueue++;
+        continue;
+      }
+
+      if (event.status === "RECOVERED" || event.whatsapp_opted_out) {
+        await db.updateDunningMessage(msg.id, { status: "cancelled" });
+        continue;
+      }
+
+      // Billing-paused: keep it queued so it resumes after an upgrade, and move on.
+      if (event.merchant_id && !(await isBillingActive(event.merchant_id))) {
+        leftInQueue++;
+        continue;
+      }
+
+      // Only WhatsApp reminders are dispatched by the sweep. Anything else would sit
+      // in the queue forever, so close it out with a reason instead.
+      if (msg.channel !== "whatsapp" || !event.customer_phone) {
+        await db.updateDunningMessage(msg.id, {
+          status: "failed",
+          error_message:
+            msg.channel !== "whatsapp"
+              ? `Scheduled ${msg.channel} reminders are not dispatched by the sweep.`
+              : "Missing customer phone number for WhatsApp dispatch.",
+        });
+        continue;
+      }
+
+      // Atomic claim: if another sweep or a QStash delivery got here first, skip it.
+      if (!(await db.claimScheduledMessage(msg.id))) {
+        continue;
+      }
+
       const dispatchResult = await sendWhatsAppDunningMessage({
         recipientPhone: event.customer_phone,
         customerName: event.customer_name,
@@ -418,21 +507,24 @@ export async function processDueScheduledMessages(merchantId?: string): Promise<
         merchantId: event.merchant_id,
       });
 
-      const sentStatus = dispatchResult.success ? "delivered" : "failed";
       await db.updateDunningMessage(msg.id, {
-        status: sentStatus,
+        status: dispatchResult.success ? "delivered" : "failed",
         sent_at: dispatchResult.success ? new Date().toISOString() : undefined,
         message_id: dispatchResult.messageId,
         error_message: dispatchResult.error,
       });
 
-      // Update current stage on the event
-      await db.updateRecoveryEvent(event.id, {
-        current_stage: msg.stage,
-      });
+      // Advance the event's stage, never move it backwards.
+      if (msg.stage > (event.current_stage ?? 1)) {
+        await db.updateRecoveryEvent(event.id, { current_stage: msg.stage });
+        event.current_stage = msg.stage;
+      }
 
       results.push({ messageId: msg.id, result: dispatchResult });
     }
+
+    if (page.length < SWEEP_PAGE_SIZE) break;
+    offset += leftInQueue;
   }
 
   return {

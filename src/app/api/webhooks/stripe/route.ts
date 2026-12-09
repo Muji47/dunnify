@@ -1,8 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import Stripe from "stripe";
 import { stripe as defaultStripe, parseFailedInvoice } from "@/lib/stripe";
-import { initiateDunningSequence, triggerCircuitBreaker } from "@/lib/scheduler";
+import {
+  initiateDunningSequence,
+  triggerCircuitBreaker,
+  InvoiceOwnershipConflictError,
+} from "@/lib/scheduler";
 import { db, UUID_REGEX } from "@/lib/db";
+import { DEV_TOOLS_ENABLED } from "@/lib/dev-tools";
+
+const DEMO_MERCHANT_ID = "00000000-0000-0000-0000-000000000001";
 
 export async function POST(req: NextRequest) {
   try {
@@ -17,7 +24,23 @@ export async function POST(req: NextRequest) {
     let webhookSecret: string | undefined;
     let stripeApiKey: string | undefined;
 
-    if (merchantIdParam && merchantIdParam !== "default") {
+    const isPlatformFallback =
+      !merchantIdParam || merchantIdParam === "default" || merchantIdParam === DEMO_MERCHANT_ID;
+
+    // Events without a tenant used to be filed under the public Founder Demo workspace,
+    // which anyone can open: real customers' contact details leaked there. Every merchant
+    // is given a ?merchant_id=… URL in Settings, so reject the fallback in production.
+    if (isPlatformFallback && !DEV_TOOLS_ENABLED) {
+      return NextResponse.json(
+        {
+          error:
+            "merchant_id is required. Use the webhook URL shown in your Dunnify Settings (…/api/webhooks/stripe?merchant_id=<your id>).",
+        },
+        { status: 400 }
+      );
+    }
+
+    if (!isPlatformFallback) {
       if (!UUID_REGEX.test(merchantIdParam)) {
         return NextResponse.json({ error: "Invalid merchant_id parameter." }, { status: 400 });
       }
@@ -35,6 +58,7 @@ export async function POST(req: NextRequest) {
         );
       }
     } else {
+      // Local/staging only (dev tools enabled): legacy single-tenant fallback for repo scripts.
       merchant = await db.getMerchant();
       webhookSecret = merchant?.stripe_webhook_secret || process.env.STRIPE_WEBHOOK_SECRET;
       stripeApiKey = merchant?.stripe_restricted_key || process.env.STRIPE_SECRET_KEY;
@@ -184,6 +208,13 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ status: "ignored", eventType: event.type });
     }
   } catch (error: any) {
+    if (error instanceof InvoiceOwnershipConflictError) {
+      // Never echo the other tenant's event back; just refuse.
+      return NextResponse.json(
+        { error: "This invoice is already tracked by another workspace." },
+        { status: 409 }
+      );
+    }
     console.error("[Dunnify Webhook Error]:", error);
     return NextResponse.json(
       { error: "Internal Server Error" },

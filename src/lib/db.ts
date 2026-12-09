@@ -692,27 +692,114 @@ export const db = {
     return Object.values(disk.dunning_messages).find((m) => m.message_id === externalMessageId) || null;
   },
 
-  async listDueScheduledMessages(cutoffIso: string): Promise<DunningMessage[]> {
+  /**
+   * One page of scheduled messages due at or before `cutoffIso`, oldest first.
+   * Pass `merchantId` to scope the query to a single tenant (so another tenant's
+   * backlog can never crowd it out), and `offset`/`limit` to page through the queue.
+   */
+  async listDueScheduledMessages(
+    cutoffIso: string,
+    options?: { merchantId?: string; offset?: number; limit?: number }
+  ): Promise<DunningMessage[]> {
+    const offset = Math.max(0, options?.offset ?? 0);
+    const limit = Math.max(1, options?.limit ?? 100);
+    const merchantId = options?.merchantId;
+
     if (supabase) {
-      const { data, error } = await supabase
+      let query = supabase
         .from("dunning_messages")
-        .select("*")
+        .select(merchantId ? "*, recovery_events!inner(merchant_id)" : "*")
         .eq("status", "scheduled")
-        .lte("scheduled_for", cutoffIso)
+        .lte("scheduled_for", cutoffIso);
+      if (merchantId) {
+        query = query.eq("recovery_events.merchant_id", merchantId);
+      }
+      const { data, error } = await query
         .order("scheduled_for", { ascending: true })
-        .limit(100);
+        .order("id", { ascending: true })
+        .range(offset, offset + limit - 1);
       if (error) {
         console.error("[Dunnify DB] listDueScheduledMessages error:", error.message);
         return [];
       }
-      return (data as DunningMessage[]) || [];
+      // Drop the embedded join column so callers get plain DunningMessage rows.
+      const rows = (data ?? []) as unknown as Array<DunningMessage & { recovery_events?: unknown }>;
+      return rows.map((row) => {
+        const msg = { ...row };
+        delete msg.recovery_events;
+        return msg as DunningMessage;
+      });
     }
 
     const cutoffMs = new Date(cutoffIso).getTime();
     const disk = readDiskDb();
     return Object.values(disk.dunning_messages)
       .filter((m) => m.status === "scheduled" && new Date(m.scheduled_for).getTime() <= cutoffMs)
-      .sort((a, b) => new Date(a.scheduled_for).getTime() - new Date(b.scheduled_for).getTime());
+      .filter(
+        (m) =>
+          !merchantId || disk.recovery_events[m.recovery_event_id]?.merchant_id === merchantId
+      )
+      .sort(
+        (a, b) =>
+          new Date(a.scheduled_for).getTime() - new Date(b.scheduled_for).getTime() ||
+          a.id.localeCompare(b.id)
+      )
+      .slice(offset, offset + limit);
+  },
+
+  /** Number of still-scheduled messages belonging to one merchant (no global cap). */
+  async countScheduledMessagesForMerchant(merchantId: string): Promise<number> {
+    if (supabase) {
+      const { count, error } = await supabase
+        .from("dunning_messages")
+        .select("id, recovery_events!inner(merchant_id)", { count: "exact", head: true })
+        .eq("status", "scheduled")
+        .eq("recovery_events.merchant_id", merchantId);
+      if (error) {
+        console.error("[Dunnify DB] countScheduledMessagesForMerchant error:", error.message);
+        return 0;
+      }
+      return count ?? 0;
+    }
+
+    const disk = readDiskDb();
+    return Object.values(disk.dunning_messages).filter(
+      (m) =>
+        m.status === "scheduled" &&
+        disk.recovery_events[m.recovery_event_id]?.merchant_id === merchantId
+    ).length;
+  },
+
+  /**
+   * Atomically claims a scheduled message for dispatch by moving it
+   * `scheduled` → `sent` in a single conditional UPDATE. Only one caller can win,
+   * so overlapping cron sweeps / QStash deliveries never send the same reminder twice.
+   * Returns false if the message was already claimed, cancelled or processed.
+   */
+  async claimScheduledMessage(id: string): Promise<boolean> {
+    if (!UUID_REGEX.test(id)) return false;
+    const claimedAt = new Date().toISOString();
+
+    if (supabase) {
+      const { data, error } = await supabase
+        .from("dunning_messages")
+        .update({ status: "sent", sent_at: claimedAt })
+        .eq("id", id)
+        .eq("status", "scheduled")
+        .select("id");
+      if (error) {
+        console.error("[Dunnify DB] claimScheduledMessage error:", error.message);
+        return false;
+      }
+      return Array.isArray(data) && data.length === 1;
+    }
+
+    const disk = readDiskDb();
+    const msg = disk.dunning_messages[id];
+    if (!msg || msg.status !== "scheduled") return false;
+    disk.dunning_messages[id] = { ...msg, status: "sent", sent_at: claimedAt };
+    writeDiskDb(disk);
+    return true;
   },
 
   async updateDunningMessage(
