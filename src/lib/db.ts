@@ -1,6 +1,10 @@
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import path from "path";
 import fs from "fs";
+import { isMerchantTestInvoice } from "./dev-tools";
+
+// PostgREST LIKE pattern for merchant test invoices ("in_test_…"), with "_" escaped.
+const MERCHANT_TEST_INVOICE_LIKE = "in\\_test\\_%";
 
 export type RecoveryStatus = "PENDING" | "RECOVERED" | "CHURNED" | "PHONE_MISSING" | "OPTED_OUT";
 export type MessageChannel = "whatsapp" | "email" | "sms";
@@ -330,6 +334,8 @@ export const db = {
     merchant_id?: string;
     status?: RecoveryStatus;
     limit?: number;
+    /** Drop events created by the dashboard's mock Stripe decline (in_test_…). */
+    excludeTestEvents?: boolean;
   }): Promise<RecoveryEvent[]> {
     if (supabase) {
       let query = supabase
@@ -338,6 +344,9 @@ export const db = {
         .order("created_at", { ascending: false });
       if (filter?.merchant_id) {
         query = query.eq("merchant_id", filter.merchant_id);
+      }
+      if (filter?.excludeTestEvents) {
+        query = query.not("stripe_invoice_id", "like", MERCHANT_TEST_INVOICE_LIKE);
       }
       if (filter?.status) {
         query = query.eq("status", filter.status);
@@ -360,6 +369,9 @@ export const db = {
 
     if (filter?.merchant_id) {
       events = events.filter((e) => e.merchant_id === filter.merchant_id);
+    }
+    if (filter?.excludeTestEvents) {
+      events = events.filter((e) => !isMerchantTestInvoice(e.stripe_invoice_id));
     }
     if (filter?.status) {
       events = events.filter((e) => e.status === filter.status);
@@ -782,20 +794,32 @@ export const db = {
         .select("amount")
         .eq("merchant_id", merchantId)
         .eq("status", "RECOVERED")
+        .not("stripe_invoice_id", "like", MERCHANT_TEST_INVOICE_LIKE)
         .gte("recovered_at", startIso);
       if (error || !data) return 0;
       return data.reduce((sum: number, row: any) => sum + Number(row.amount || 0), 0);
     }
 
-    const events = await this.listRecoveryEvents({ merchant_id: merchantId, status: "RECOVERED" });
+    // Test events never count toward the billable monthly recovered volume.
+    const events = await this.listRecoveryEvents({
+      merchant_id: merchantId,
+      status: "RECOVERED",
+      excludeTestEvents: true,
+    });
     return events
       .filter((e) => (e.recovered_at || e.updated_at) >= startIso)
       .reduce((sum, e) => sum + Number(e.amount || 0), 0);
   },
 
   // Calculate live Merchant KPIs
-  async getDashboardKPIs(merchantId?: string): Promise<DashboardKPIs> {
-    const events = await this.listRecoveryEvents(merchantId ? { merchant_id: merchantId } : undefined);
+  async getDashboardKPIs(
+    merchantId?: string,
+    options?: { excludeTestEvents?: boolean }
+  ): Promise<DashboardKPIs> {
+    const events = await this.listRecoveryEvents({
+      ...(merchantId ? { merchant_id: merchantId } : {}),
+      excludeTestEvents: options?.excludeTestEvents,
+    });
 
     let totalRecoveredCash = 0;
     let totalFailedVolume = 0;

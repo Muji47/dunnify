@@ -6,6 +6,7 @@ import {
   unauthorizedResponse,
 } from "@/lib/auth";
 import { evaluateMerchantBilling } from "@/lib/polar";
+import { DEV_TOOLS_ENABLED } from "@/lib/dev-tools";
 
 function maskDemoEmail(email?: string | null): string {
   if (!email || !email.includes("@")) return "demo•••@example.com";
@@ -28,9 +29,11 @@ export async function GET() {
     }
 
     const merchantId = auth.merchant.id;
+    // Mock-decline test events only show up where dev tools are enabled (local/staging).
+    const excludeTestEvents = !DEV_TOOLS_ENABLED;
     const [kpis, rawEvents, monthlyRecovered] = await Promise.all([
-      db.getDashboardKPIs(merchantId),
-      db.listRecoveryEvents({ merchant_id: merchantId }),
+      db.getDashboardKPIs(merchantId, { excludeTestEvents }),
+      db.listRecoveryEvents({ merchant_id: merchantId, excludeTestEvents }),
       db.getMonthlyRecoveredVolume(merchantId),
     ]);
 

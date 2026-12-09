@@ -10,6 +10,7 @@ import {
   unauthorizedResponse,
   demoReadOnlyResponse,
 } from "@/lib/auth";
+import { DEV_TOOLS_ENABLED } from "@/lib/dev-tools";
 
 function hasValidCronSecret(req: NextRequest): boolean {
   const cronSecret = process.env.CRON_SECRET?.trim();
@@ -96,6 +97,13 @@ export async function POST(req: NextRequest) {
 
     // Mode A: Time-Machine Simulation (scoped strictly to the caller's merchant)
     if (advanceHours !== undefined) {
+      // QA-only: it fires real Stage 2/3 reminders early, bypassing the schedule.
+      if (!DEV_TOOLS_ENABLED) {
+        return NextResponse.json(
+          { error: "Time-Machine is a developer tool and is disabled in this environment." },
+          { status: 403 }
+        );
+      }
       const hours = Number(advanceHours);
       if (!Number.isFinite(hours) || hours <= 0 || hours > 720) {
         return NextResponse.json(
