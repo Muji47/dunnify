@@ -1,6 +1,10 @@
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import path from "path";
 import fs from "fs";
+import { isMerchantTestInvoice } from "./dev-tools";
+
+// PostgREST LIKE pattern for merchant test invoices ("in_test_…"), with "_" escaped.
+const MERCHANT_TEST_INVOICE_LIKE = "in\\_test\\_%";
 
 export type RecoveryStatus = "PENDING" | "RECOVERED" | "CHURNED" | "PHONE_MISSING" | "OPTED_OUT";
 export type MessageChannel = "whatsapp" | "email" | "sms";
@@ -330,6 +334,8 @@ export const db = {
     merchant_id?: string;
     status?: RecoveryStatus;
     limit?: number;
+    /** Drop events created by the dashboard's mock Stripe decline (in_test_…). */
+    excludeTestEvents?: boolean;
   }): Promise<RecoveryEvent[]> {
     if (supabase) {
       let query = supabase
@@ -338,6 +344,9 @@ export const db = {
         .order("created_at", { ascending: false });
       if (filter?.merchant_id) {
         query = query.eq("merchant_id", filter.merchant_id);
+      }
+      if (filter?.excludeTestEvents) {
+        query = query.not("stripe_invoice_id", "like", MERCHANT_TEST_INVOICE_LIKE);
       }
       if (filter?.status) {
         query = query.eq("status", filter.status);
@@ -360,6 +369,9 @@ export const db = {
 
     if (filter?.merchant_id) {
       events = events.filter((e) => e.merchant_id === filter.merchant_id);
+    }
+    if (filter?.excludeTestEvents) {
+      events = events.filter((e) => !isMerchantTestInvoice(e.stripe_invoice_id));
     }
     if (filter?.status) {
       events = events.filter((e) => e.status === filter.status);
@@ -680,27 +692,114 @@ export const db = {
     return Object.values(disk.dunning_messages).find((m) => m.message_id === externalMessageId) || null;
   },
 
-  async listDueScheduledMessages(cutoffIso: string): Promise<DunningMessage[]> {
+  /**
+   * One page of scheduled messages due at or before `cutoffIso`, oldest first.
+   * Pass `merchantId` to scope the query to a single tenant (so another tenant's
+   * backlog can never crowd it out), and `offset`/`limit` to page through the queue.
+   */
+  async listDueScheduledMessages(
+    cutoffIso: string,
+    options?: { merchantId?: string; offset?: number; limit?: number }
+  ): Promise<DunningMessage[]> {
+    const offset = Math.max(0, options?.offset ?? 0);
+    const limit = Math.max(1, options?.limit ?? 100);
+    const merchantId = options?.merchantId;
+
     if (supabase) {
-      const { data, error } = await supabase
+      let query = supabase
         .from("dunning_messages")
-        .select("*")
+        .select(merchantId ? "*, recovery_events!inner(merchant_id)" : "*")
         .eq("status", "scheduled")
-        .lte("scheduled_for", cutoffIso)
+        .lte("scheduled_for", cutoffIso);
+      if (merchantId) {
+        query = query.eq("recovery_events.merchant_id", merchantId);
+      }
+      const { data, error } = await query
         .order("scheduled_for", { ascending: true })
-        .limit(100);
+        .order("id", { ascending: true })
+        .range(offset, offset + limit - 1);
       if (error) {
         console.error("[Dunnify DB] listDueScheduledMessages error:", error.message);
         return [];
       }
-      return (data as DunningMessage[]) || [];
+      // Drop the embedded join column so callers get plain DunningMessage rows.
+      const rows = (data ?? []) as unknown as Array<DunningMessage & { recovery_events?: unknown }>;
+      return rows.map((row) => {
+        const msg = { ...row };
+        delete msg.recovery_events;
+        return msg as DunningMessage;
+      });
     }
 
     const cutoffMs = new Date(cutoffIso).getTime();
     const disk = readDiskDb();
     return Object.values(disk.dunning_messages)
       .filter((m) => m.status === "scheduled" && new Date(m.scheduled_for).getTime() <= cutoffMs)
-      .sort((a, b) => new Date(a.scheduled_for).getTime() - new Date(b.scheduled_for).getTime());
+      .filter(
+        (m) =>
+          !merchantId || disk.recovery_events[m.recovery_event_id]?.merchant_id === merchantId
+      )
+      .sort(
+        (a, b) =>
+          new Date(a.scheduled_for).getTime() - new Date(b.scheduled_for).getTime() ||
+          a.id.localeCompare(b.id)
+      )
+      .slice(offset, offset + limit);
+  },
+
+  /** Number of still-scheduled messages belonging to one merchant (no global cap). */
+  async countScheduledMessagesForMerchant(merchantId: string): Promise<number> {
+    if (supabase) {
+      const { count, error } = await supabase
+        .from("dunning_messages")
+        .select("id, recovery_events!inner(merchant_id)", { count: "exact", head: true })
+        .eq("status", "scheduled")
+        .eq("recovery_events.merchant_id", merchantId);
+      if (error) {
+        console.error("[Dunnify DB] countScheduledMessagesForMerchant error:", error.message);
+        return 0;
+      }
+      return count ?? 0;
+    }
+
+    const disk = readDiskDb();
+    return Object.values(disk.dunning_messages).filter(
+      (m) =>
+        m.status === "scheduled" &&
+        disk.recovery_events[m.recovery_event_id]?.merchant_id === merchantId
+    ).length;
+  },
+
+  /**
+   * Atomically claims a scheduled message for dispatch by moving it
+   * `scheduled` → `sent` in a single conditional UPDATE. Only one caller can win,
+   * so overlapping cron sweeps / QStash deliveries never send the same reminder twice.
+   * Returns false if the message was already claimed, cancelled or processed.
+   */
+  async claimScheduledMessage(id: string): Promise<boolean> {
+    if (!UUID_REGEX.test(id)) return false;
+    const claimedAt = new Date().toISOString();
+
+    if (supabase) {
+      const { data, error } = await supabase
+        .from("dunning_messages")
+        .update({ status: "sent", sent_at: claimedAt })
+        .eq("id", id)
+        .eq("status", "scheduled")
+        .select("id");
+      if (error) {
+        console.error("[Dunnify DB] claimScheduledMessage error:", error.message);
+        return false;
+      }
+      return Array.isArray(data) && data.length === 1;
+    }
+
+    const disk = readDiskDb();
+    const msg = disk.dunning_messages[id];
+    if (!msg || msg.status !== "scheduled") return false;
+    disk.dunning_messages[id] = { ...msg, status: "sent", sent_at: claimedAt };
+    writeDiskDb(disk);
+    return true;
   },
 
   async updateDunningMessage(
@@ -782,20 +881,32 @@ export const db = {
         .select("amount")
         .eq("merchant_id", merchantId)
         .eq("status", "RECOVERED")
+        .not("stripe_invoice_id", "like", MERCHANT_TEST_INVOICE_LIKE)
         .gte("recovered_at", startIso);
       if (error || !data) return 0;
       return data.reduce((sum: number, row: any) => sum + Number(row.amount || 0), 0);
     }
 
-    const events = await this.listRecoveryEvents({ merchant_id: merchantId, status: "RECOVERED" });
+    // Test events never count toward the billable monthly recovered volume.
+    const events = await this.listRecoveryEvents({
+      merchant_id: merchantId,
+      status: "RECOVERED",
+      excludeTestEvents: true,
+    });
     return events
       .filter((e) => (e.recovered_at || e.updated_at) >= startIso)
       .reduce((sum, e) => sum + Number(e.amount || 0), 0);
   },
 
   // Calculate live Merchant KPIs
-  async getDashboardKPIs(merchantId?: string): Promise<DashboardKPIs> {
-    const events = await this.listRecoveryEvents(merchantId ? { merchant_id: merchantId } : undefined);
+  async getDashboardKPIs(
+    merchantId?: string,
+    options?: { excludeTestEvents?: boolean }
+  ): Promise<DashboardKPIs> {
+    const events = await this.listRecoveryEvents({
+      ...(merchantId ? { merchant_id: merchantId } : {}),
+      excludeTestEvents: options?.excludeTestEvents,
+    });
 
     let totalRecoveredCash = 0;
     let totalFailedVolume = 0;

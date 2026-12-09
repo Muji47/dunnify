@@ -8,6 +8,7 @@ import { Logo } from "@/components/brand/Logo";
 import { getSupabaseBrowserClient } from "@/lib/supabase-client";
 import { RealtimeToasts, DashboardToast } from "@/components/dashboard/RealtimeToasts";
 import { RecoveryAnalytics } from "@/components/dashboard/RecoveryAnalytics";
+import { DEV_TOOLS_ENABLED, isSimulatedInvoice } from "@/lib/dev-tools";
 import {
   DollarSign,
   TrendingUp,
@@ -53,6 +54,7 @@ export default function DashboardPage() {
   });
   const [events, setEvents] = useState<any[]>([]);
   const [merchant, setMerchant] = useState<any>(null);
+  const [statsError, setStatsError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
   const [searchQuery, setSearchQuery] = useState<string>("");
 
@@ -127,29 +129,33 @@ export default function DashboardPage() {
         router.push("/login?redirect=/dashboard");
         return;
       }
-      if (res.ok) {
-        const data = await res.json();
-        setKpis(data.kpis);
-        setEvents(data.events);
-        setMerchant(data.merchant);
-        setBilling(data.billing || null);
-        setIsDemoMode(Boolean(data.isDemo));
-        merchantIdRef.current = data.merchant?.id || null;
-        if (data.merchant) {
-          setSettingsForm({
-            quiet_hours_enabled: data.merchant.quiet_hours_enabled ?? true,
-            quiet_hours_start: data.merchant.quiet_hours_start || "22:00",
-            quiet_hours_end: data.merchant.quiet_hours_end || "08:00",
-            stripe_webhook_secret: data.merchant.stripe_webhook_secret || "",
-            stripe_restricted_key: data.merchant.stripe_restricted_key || "",
-            meta_whatsapp_phone_number_id: data.merchant.meta_whatsapp_phone_number_id || "",
-            meta_whatsapp_token: data.merchant.meta_whatsapp_token || "",
-            slack_webhook_url: data.merchant.slack_webhook_url || "",
-          });
-        }
+      if (!res.ok) {
+        setStatsError("We couldn't load your dashboard data. Please retry in a moment.");
+        return;
+      }
+      setStatsError(null);
+      const data = await res.json();
+      setKpis(data.kpis);
+      setEvents(data.events);
+      setMerchant(data.merchant);
+      setBilling(data.billing || null);
+      setIsDemoMode(Boolean(data.isDemo));
+      merchantIdRef.current = data.merchant?.id || null;
+      if (data.merchant) {
+        setSettingsForm({
+          quiet_hours_enabled: data.merchant.quiet_hours_enabled ?? true,
+          quiet_hours_start: data.merchant.quiet_hours_start || "22:00",
+          quiet_hours_end: data.merchant.quiet_hours_end || "08:00",
+          stripe_webhook_secret: data.merchant.stripe_webhook_secret || "",
+          stripe_restricted_key: data.merchant.stripe_restricted_key || "",
+          meta_whatsapp_phone_number_id: data.merchant.meta_whatsapp_phone_number_id || "",
+          meta_whatsapp_token: data.merchant.meta_whatsapp_token || "",
+          slack_webhook_url: data.merchant.slack_webhook_url || "",
+        });
       }
     } catch (err) {
       console.error("Dashboard fetch error:", err);
+      setStatsError("We couldn't reach Dunnify. Check your connection and retry.");
     } finally {
       setLoading(false);
     }
@@ -536,6 +542,11 @@ export default function DashboardPage() {
     }
   };
 
+  // Simulated "Settle" only makes sense for simulated invoices (real Stripe invoices are
+  // settled by Stripe webhooks), and only in the public demo or with dev tools enabled.
+  const canSimulateSettle = (ev: { stripe_invoice_id?: string | null } | null) =>
+    isSimulatedInvoice(ev?.stripe_invoice_id) && (isDemoMode || DEV_TOOLS_ENABLED);
+
   const handleSimulatePaymentClearance = async (token: string) => {
     try {
       await fetch(`/api/pay/${token}`, { method: "POST" });
@@ -655,13 +666,15 @@ export default function DashboardPage() {
             </span>
           </button>
 
-          <button
-            onClick={() => setIsTestModalOpen(true)}
-            className="px-3.5 py-2 rounded-xl text-xs font-bold bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 transition flex items-center gap-1.5 cursor-pointer"
-          >
-            <Zap className="w-3.5 h-3.5 text-rose-400" />
-            <span>Simulate Stripe Decline</span>
-          </button>
+          {DEV_TOOLS_ENABLED && (
+            <button
+              onClick={() => setIsTestModalOpen(true)}
+              className="px-3.5 py-2 rounded-xl text-xs font-bold bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 transition flex items-center gap-1.5 cursor-pointer"
+            >
+              <Zap className="w-3.5 h-3.5 text-rose-400" />
+              <span>Simulate Stripe Decline</span>
+            </button>
+          )}
 
           <button
             onClick={() => setIsSettingsModalOpen(true)}
@@ -682,16 +695,19 @@ export default function DashboardPage() {
           <div className="flex items-center gap-2 pl-2 border-l border-white/[0.08]">
             <div className="flex items-center gap-2">
               <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-emerald-500 to-teal-400 text-black font-bold text-xs flex items-center justify-center shadow-md">
-                {merchant?.name ? merchant.name.substring(0, 2).toUpperCase() : "FM"}
+                {merchant?.name ? merchant.name.substring(0, 2).toUpperCase() : <User className="w-4 h-4" />}
               </div>
-              <div className="hidden lg:block text-left">
-                <div className="text-xs font-bold text-slate-200 leading-tight">
-                  {merchant?.name || "Founder Merchant"}
+              {merchant ? (
+                <div className="hidden lg:block text-left">
+                  <div className="text-xs font-bold text-slate-200 leading-tight">{merchant.name}</div>
+                  <div className="text-[10px] text-slate-400 font-mono leading-tight">{merchant.email}</div>
                 </div>
-                <div className="text-[10px] text-slate-400 font-mono leading-tight">
-                  {merchant?.email || "founder@dunnify.com"}
+              ) : (
+                <div className="hidden lg:block space-y-1" aria-hidden="true">
+                  <div className="h-2.5 w-24 rounded bg-white/[0.08] animate-pulse" />
+                  <div className="h-2 w-32 rounded bg-white/[0.05] animate-pulse" />
                 </div>
-              </div>
+              )}
             </div>
 
             <button
@@ -735,24 +751,28 @@ export default function DashboardPage() {
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
               Refresh
             </button>
-            <button
-              onClick={() => handleTimeMachineAdvance(48)}
-              disabled={timeMachineLoading}
-              title="Time-Machine: Advance scheduled dunning queue by 48h to trigger Stage 2 (Gentle Reminder) immediately"
-              className="px-3 py-2 rounded-xl text-xs font-semibold bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 transition flex items-center gap-1.5"
-            >
-              <FastForward className={`w-3.5 h-3.5 text-indigo-400 ${timeMachineLoading ? "animate-pulse" : ""}`} />
-              <span>Time-Machine (+48h)</span>
-            </button>
-            <button
-              onClick={() => handleTimeMachineAdvance(96)}
-              disabled={timeMachineLoading}
-              title="Time-Machine: Advance scheduled dunning queue by 96h to trigger Stage 3 (Final Notice) immediately"
-              className="px-3 py-2 rounded-xl text-xs font-semibold bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 transition flex items-center gap-1.5"
-            >
-              <FastForward className={`w-3.5 h-3.5 text-amber-400 ${timeMachineLoading ? "animate-pulse" : ""}`} />
-              <span>Time-Machine (+96h)</span>
-            </button>
+            {DEV_TOOLS_ENABLED && (
+              <>
+                <button
+                  onClick={() => handleTimeMachineAdvance(48)}
+                  disabled={timeMachineLoading}
+                  title="Time-Machine: Advance scheduled dunning queue by 48h to trigger Stage 2 (Gentle Reminder) immediately"
+                  className="px-3 py-2 rounded-xl text-xs font-semibold bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 transition flex items-center gap-1.5"
+                >
+                  <FastForward className={`w-3.5 h-3.5 text-indigo-400 ${timeMachineLoading ? "animate-pulse" : ""}`} />
+                  <span>Time-Machine (+48h)</span>
+                </button>
+                <button
+                  onClick={() => handleTimeMachineAdvance(96)}
+                  disabled={timeMachineLoading}
+                  title="Time-Machine: Advance scheduled dunning queue by 96h to trigger Stage 3 (Final Notice) immediately"
+                  className="px-3 py-2 rounded-xl text-xs font-semibold bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 transition flex items-center gap-1.5"
+                >
+                  <FastForward className={`w-3.5 h-3.5 text-amber-400 ${timeMachineLoading ? "animate-pulse" : ""}`} />
+                  <span>Time-Machine (+96h)</span>
+                </button>
+              </>
+            )}
             <button
               onClick={handleProcessDueMessages}
               className="px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-black transition shadow-lg shadow-emerald-500/20 flex items-center gap-1.5"
@@ -797,6 +817,28 @@ export default function DashboardPage() {
               className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-black font-bold text-xs transition shrink-0 cursor-pointer"
             >
               Choose Plan →
+            </button>
+          </div>
+        )}
+
+        {/* Dashboard data load failure */}
+        {statsError && (
+          <div
+            role="alert"
+            className="mb-6 p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5">
+              <AlertCircle className="w-5 h-5 text-rose-400 shrink-0" />
+              <span>{statsError}</span>
+            </div>
+            <button
+              onClick={() => {
+                setLoading(true);
+                fetchData();
+              }}
+              className="px-4 py-2 rounded-xl bg-rose-400 hover:bg-rose-300 text-black font-bold text-xs transition shrink-0 cursor-pointer"
+            >
+              Retry
             </button>
           </div>
         )}
@@ -1066,7 +1108,7 @@ export default function DashboardPage() {
 
                       {/* Actions */}
                       <td className="py-4 px-5 text-right space-x-2">
-                        {ev.status === "PENDING" && (
+                        {ev.status === "PENDING" && canSimulateSettle(ev) && (
                           <button
                             onClick={() => handleSimulatePaymentClearance(ev.pay_token)}
                             className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-300 font-bold transition text-[11px] cursor-pointer"
@@ -1197,7 +1239,8 @@ export default function DashboardPage() {
                 <ExternalLink className="w-3.5 h-3.5" />
               </a>
 
-              {selectedEventForTimeline.status !== "RECOVERED" && (
+              {selectedEventForTimeline.status !== "RECOVERED" &&
+                canSimulateSettle(selectedEventForTimeline) && (
                 <button
                   onClick={() => handleSimulatePaymentClearance(selectedEventForTimeline.pay_token)}
                   className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-bold text-xs transition cursor-pointer"
@@ -1213,7 +1256,7 @@ export default function DashboardPage() {
       {/* ------------------------------------------------------------------ */}
       {/* Trigger Test Payment Failure Modal */}
       {/* ------------------------------------------------------------------ */}
-      {isTestModalOpen && (
+      {DEV_TOOLS_ENABLED && isTestModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-[#111C2E] border border-white/[0.1] rounded-3xl w-full max-w-lg p-6 sm:p-8 shadow-2xl relative">
             <button

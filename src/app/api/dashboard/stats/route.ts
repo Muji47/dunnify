@@ -6,19 +6,8 @@ import {
   unauthorizedResponse,
 } from "@/lib/auth";
 import { evaluateMerchantBilling } from "@/lib/polar";
-
-function maskDemoEmail(email?: string | null): string {
-  if (!email || !email.includes("@")) return "demo•••@example.com";
-  const [local, domain] = email.split("@");
-  return `${local.slice(0, Math.min(2, local.length))}•••@${domain}`;
-}
-
-function maskDemoPhone(phone?: string | null): string | undefined {
-  if (!phone) return undefined;
-  const digits = phone.replace(/[^0-9]/g, "");
-  if (digits.length < 4) return "••••••";
-  return `+•• ••• ••• ${digits.slice(-4)}`;
-}
+import { DEV_TOOLS_ENABLED } from "@/lib/dev-tools";
+import { maskEventForDemo } from "@/lib/demo-mask";
 
 export async function GET() {
   try {
@@ -28,29 +17,20 @@ export async function GET() {
     }
 
     const merchantId = auth.merchant.id;
-    const [kpis, rawEvents, monthlyRecovered] = await Promise.all([
-      db.getDashboardKPIs(merchantId),
-      db.listRecoveryEvents({ merchant_id: merchantId }),
+    // Mock-decline test events only show up where dev tools are enabled (local/staging).
+    const excludeTestEvents = !DEV_TOOLS_ENABLED;
+    const [kpis, rawEvents, monthlyRecovered, merchantScheduledCount] = await Promise.all([
+      db.getDashboardKPIs(merchantId, { excludeTestEvents }),
+      db.listRecoveryEvents({ merchant_id: merchantId, excludeTestEvents }),
       db.getMonthlyRecoveredVolume(merchantId),
+      // Per-merchant count in SQL: no global 100-row cap that other tenants can fill.
+      db.countScheduledMessagesForMerchant(merchantId),
     ]);
-
-    const eventIds = new Set(rawEvents.map((e) => e.id));
-    const farFuture = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
-    const dueScheduled = await db.listDueScheduledMessages(farFuture);
-    const merchantScheduledCount = dueScheduled.filter((m) =>
-      eventIds.has(m.recovery_event_id)
-    ).length;
 
     const billing = evaluateMerchantBilling(auth.merchant, monthlyRecovered);
 
     // Mask contact PII when viewing the public Founder Demo workspace
-    const events = auth.isDemo
-      ? rawEvents.map((ev) => ({
-          ...ev,
-          customer_email: maskDemoEmail(ev.customer_email),
-          customer_phone: maskDemoPhone(ev.customer_phone),
-        }))
-      : rawEvents;
+    const events = auth.isDemo ? rawEvents.map(maskEventForDemo) : rawEvents;
 
     return NextResponse.json({
       kpis,

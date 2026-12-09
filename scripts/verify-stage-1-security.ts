@@ -1,8 +1,23 @@
 /**
  * Stage 1 Security & Multi-Tenancy Verification Suite
- * Tests against BASE_URL (defaults to https://dunnify.vercel.app or http://localhost:3000)
+ * Tests against TEST_BASE_URL (defaults to http://localhost:3000).
+ *
+ * Refuses to run against a non-local host unless ALLOW_REMOTE_TARGET=1 is set,
+ * so it can never hit production by accident.
  */
-const BASE_URL = process.env.TEST_BASE_URL || "https://dunnify.vercel.app";
+const BASE_URL = (process.env.TEST_BASE_URL || "http://localhost:3000").replace(/\/$/, "");
+
+{
+  const { hostname } = new URL(BASE_URL);
+  const isLocal = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(hostname);
+  if (!isLocal && process.env.ALLOW_REMOTE_TARGET !== "1") {
+    console.error(
+      `[ABORT] Refusing to run security checks against non-local host "${hostname}". ` +
+        `Set ALLOW_REMOTE_TARGET=1 to target it deliberately.`
+    );
+    process.exit(1);
+  }
+}
 
 async function assertStatus(label: string, res: Response, expected: number | number[]) {
   const allowed = Array.isArray(expected) ? expected : [expected];

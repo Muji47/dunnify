@@ -10,6 +10,7 @@ import {
   unauthorizedResponse,
   demoReadOnlyResponse,
 } from "@/lib/auth";
+import { DEV_TOOLS_ENABLED } from "@/lib/dev-tools";
 
 function hasValidCronSecret(req: NextRequest): boolean {
   const cronSecret = process.env.CRON_SECRET?.trim();
@@ -96,6 +97,13 @@ export async function POST(req: NextRequest) {
 
     // Mode A: Time-Machine Simulation (scoped strictly to the caller's merchant)
     if (advanceHours !== undefined) {
+      // QA-only: it fires real Stage 2/3 reminders early, bypassing the schedule.
+      if (!DEV_TOOLS_ENABLED) {
+        return NextResponse.json(
+          { error: "Time-Machine is a developer tool and is disabled in this environment." },
+          { status: 403 }
+        );
+      }
       const hours = Number(advanceHours);
       if (!Number.isFinite(hours) || hours <= 0 || hours > 720) {
         return NextResponse.json(
@@ -105,18 +113,14 @@ export async function POST(req: NextRequest) {
       }
 
       const cutoffIso = new Date(Date.now() + hours * 3600 * 1000).toISOString();
-      const eligibleMessages = await db.listDueScheduledMessages(cutoffIso);
-      const allowedEventIds = scopedMerchantId
-        ? new Set(
-            (await db.listRecoveryEvents({ merchant_id: scopedMerchantId })).map((e) => e.id)
-          )
-        : null;
+      // Scoped in the query itself, so another tenant's backlog can't crowd this one out.
+      const eligibleMessages = await db.listDueScheduledMessages(cutoffIso, {
+        merchantId: scopedMerchantId,
+        limit: 1000,
+      });
 
       let acceleratedCount = 0;
       for (const msg of eligibleMessages) {
-        if (allowedEventIds && !allowedEventIds.has(msg.recovery_event_id)) {
-          continue;
-        }
         await db.updateDunningMessage(msg.id, {
           scheduled_for: new Date(Date.now() - 1000).toISOString(),
         });
@@ -207,6 +211,14 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      // Atomic claim: a QStash delivery and a cron sweep can target the same message at once.
+      if (verifiedMessageId && !(await db.claimScheduledMessage(verifiedMessageId))) {
+        return NextResponse.json({
+          status: "already_processed",
+          message: "Message was already claimed by another dispatcher.",
+        });
+      }
+
       const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "https://dunnify.vercel.app").replace(/\/$/, "");
       const actionUrl = `${appUrl}/pay/${event.pay_token}`;
       const dispatchResult = await sendWhatsAppDunningMessage({
@@ -246,7 +258,10 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      await db.updateRecoveryEvent(event.id, { current_stage: stage });
+      // Advance the stage, never move it backwards (e.g. a late Stage 1 after Stage 3).
+      if (stage > (event.current_stage ?? 1)) {
+        await db.updateRecoveryEvent(event.id, { current_stage: stage });
+      }
 
       return NextResponse.json({
         status: "dispatched",
@@ -288,16 +303,16 @@ export async function GET(req: NextRequest) {
 
   if (action === "status") {
     const farFuture = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
-    let scheduled = await db.listDueScheduledMessages(farFuture);
-    if (scopedMerchantId) {
-      const allowedEventIds = new Set(
-        (await db.listRecoveryEvents({ merchant_id: scopedMerchantId })).map((e) => e.id)
-      );
-      scheduled = scheduled.filter((m) => allowedEventIds.has(m.recovery_event_id));
-    }
+    // Scoped in the query and counted without a cap, so another tenant's backlog can't zero it.
+    const [scheduled, scheduledMessagesCount] = await Promise.all([
+      db.listDueScheduledMessages(farFuture, { merchantId: scopedMerchantId, limit: 100 }),
+      scopedMerchantId
+        ? db.countScheduledMessagesForMerchant(scopedMerchantId)
+        : Promise.resolve(undefined),
+    ]);
     return NextResponse.json({
       status: "ok",
-      scheduledMessagesCount: scheduled.length,
+      scheduledMessagesCount: scheduledMessagesCount ?? scheduled.length,
       scheduled,
     });
   }

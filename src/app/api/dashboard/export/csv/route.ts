@@ -5,6 +5,7 @@ import {
   unauthorizedResponse,
   demoReadOnlyResponse,
 } from "@/lib/auth";
+import { DEV_TOOLS_ENABLED } from "@/lib/dev-tools";
 
 export async function GET() {
   try {
@@ -19,7 +20,10 @@ export async function GET() {
       );
     }
 
-    const events = await db.listRecoveryEvents({ merchant_id: auth.merchant.id });
+    const events = await db.listRecoveryEvents({
+      merchant_id: auth.merchant.id,
+      excludeTestEvents: !DEV_TOOLS_ENABLED,
+    });
 
     const headers = [
       "Event ID",

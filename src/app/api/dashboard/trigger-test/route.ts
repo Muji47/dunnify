@@ -6,8 +6,14 @@ import {
   unauthorizedResponse,
   demoReadOnlyResponse,
 } from "@/lib/auth";
+import { DEV_TOOLS_ENABLED } from "@/lib/dev-tools";
 
 export async function POST(req: NextRequest) {
+  // Mock Stripe declines are a QA tool: closed unless dev tools are explicitly enabled.
+  if (!DEV_TOOLS_ENABLED) {
+    return NextResponse.json({ error: "Not found." }, { status: 404 });
+  }
+
   try {
     const auth = await getAuthenticatedMerchant();
     if (!auth.authenticated || !auth.merchant) {
