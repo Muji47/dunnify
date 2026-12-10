@@ -13,7 +13,6 @@ import {
   ShieldCheck,
   AlertCircle,
   RefreshCw,
-  Zap,
 } from "lucide-react";
 
 function LoginForm() {
@@ -31,7 +30,6 @@ function LoginForm() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
-  const [demoLoading, setDemoLoading] = useState(false);
   const [error, setError] = useState("");
   const [resetMessage, setResetMessage] = useState("");
   const [resettingPassword, setResettingPassword] = useState(false);
@@ -91,30 +89,6 @@ function LoginForm() {
     }
   };
 
-  const handleDemoLogin = async () => {
-    setDemoLoading(true);
-    setError("");
-
-    try {
-      const res = await fetch("/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isDemo: true }),
-      });
-
-      if (!res.ok) {
-        throw new Error("Demo access failed");
-      }
-
-      router.push(redirectPath);
-      router.refresh();
-    } catch (err: any) {
-      setError("Unable to initiate demo session.");
-    } finally {
-      setDemoLoading(false);
-    }
-  };
-
   return (
     <div className="min-h-screen bg-[#080F1C] text-slate-100 flex flex-col justify-between selection:bg-emerald-500 selection:text-black relative overflow-hidden">
       {/* Background glow effects */}
@@ -150,37 +124,6 @@ function LoginForm() {
             <p className="text-xs sm:text-sm text-slate-400 mt-2">
               Sign in to monitor your WhatsApp dunning sequences and live recovered ARR.
             </p>
-          </div>
-
-          {/* 1-Click Instant Demo Button */}
-          <div className="mb-6">
-            <button
-              onClick={handleDemoLogin}
-              disabled={demoLoading || loading}
-              className="w-full py-3.5 px-4 rounded-2xl bg-gradient-to-r from-emerald-500/20 via-teal-500/20 to-emerald-500/20 hover:from-emerald-500/30 hover:to-teal-500/30 border border-emerald-500/40 text-emerald-300 font-bold text-xs transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/10 group cursor-pointer"
-            >
-              {demoLoading ? (
-                <>
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>Launching Founder Session...</span>
-                </>
-              ) : (
-                <>
-                  <Zap className="w-4 h-4 text-emerald-400 fill-emerald-400 group-hover:scale-110 transition" />
-                  <span>1-Click Founder Demo Access</span>
-                  <span className="text-[10px] uppercase font-mono px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 ml-1">
-                    Instant
-                  </span>
-                </>
-              )}
-            </button>
-            <div className="flex items-center gap-3 my-5">
-              <div className="flex-1 h-px bg-white/[0.08]" />
-              <span className="text-[11px] text-slate-500 uppercase tracking-wider font-semibold">
-                Or sign in with password
-              </span>
-              <div className="flex-1 h-px bg-white/[0.08]" />
-            </div>
           </div>
 
           {/* Error / Reset Message Alerts */}
@@ -244,7 +187,7 @@ function LoginForm() {
             <div className="pt-2">
               <button
                 type="submit"
-                disabled={loading || demoLoading}
+                disabled={loading}
                 className="w-full py-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-xs transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 cursor-pointer disabled:opacity-50"
               >
                 {loading ? (
